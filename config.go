@@ -44,6 +44,8 @@ func buildConfig(options []Option) config {
 	cfg.shards = normalizeShards(cfg.shards)
 	if cfg.tickInterval <= 0 {
 		cfg.tickInterval = defaultTickInterval
+	} else if cfg.tickInterval < time.Millisecond {
+		cfg.tickInterval = time.Millisecond
 	}
 	if cfg.wheelSize <= 0 {
 		cfg.wheelSize = defaultWheelSize
@@ -80,7 +82,7 @@ func WithShards(n int) Option {
 	}
 }
 
-// WithTickInterval sets the time wheel tick granularity. Default is 1s.
+// WithTickInterval sets the time wheel tick granularity (minimum 1ms). Default is 1s.
 func WithTickInterval(d time.Duration) Option {
 	return func(c *config) {
 		c.tickInterval = d

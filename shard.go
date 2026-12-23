@@ -15,7 +15,7 @@ const (
 
 type entry[V any] struct {
 	value    V
-	expireAt int64 // monotonic nanosecond offset from Cache.epoch; 0 means no expiration
+	expireAt int64 // monotonic millisecond offset from Cache.epoch; 0 means no expiration
 	version  uint64
 }
 
@@ -41,12 +41,19 @@ func (s *shard[K, V]) init(epoch time.Time, cfg config, maxEntries int, onEvict 
 	s.maxEntries = maxEntries
 	s.onEvict = onEvict
 	s.items = make(map[K]entry[V])
-	s.wheel = newTimeWheel[K](cfg.wheelSize, int64(cfg.tickInterval), nowMono(epoch))
+	s.wheel = newTimeWheel[K](cfg.wheelSize, durationToMs(cfg.tickInterval), nowMs(epoch))
 }
 
-func nowMono(epoch time.Time) int64 {
-	// Add 1 so every valid monotonic timestamp is >= 1, reserving 0 for "no expiration".
-	return int64(time.Since(epoch)) + 1
+func nowMs(epoch time.Time) int64 {
+	return time.Since(epoch).Milliseconds()
+}
+
+func durationToMs(d time.Duration) int64 {
+	ms := int64(d) / int64(time.Millisecond)
+	if int64(d)%int64(time.Millisecond) != 0 {
+		ms++
+	}
+	return ms
 }
 
 func isExpiredTTL(ttl time.Duration) bool {
@@ -57,7 +64,7 @@ func addTTL(now int64, ttl time.Duration) int64 {
 	if ttl == NoTTL {
 		return 0
 	}
-	d := int64(ttl)
+	d := durationToMs(ttl)
 	if now > math.MaxInt64-d {
 		return math.MaxInt64
 	}
@@ -69,7 +76,7 @@ func (s *shard[K, V]) set(key K, value V, ttl time.Duration) {
 		s.delete(key)
 		return
 	}
-	now := nowMono(s.epoch)
+	now := nowMs(s.epoch)
 	var evictValue V
 	var evictReason EvictReason
 	var evicted bool
@@ -105,7 +112,7 @@ func (s *shard[K, V]) setNX(key K, value V, ttl time.Duration) bool {
 	if isExpiredTTL(ttl) {
 		return false
 	}
-	now := nowMono(s.epoch)
+	now := nowMs(s.epoch)
 	var evictValue V
 	var evictReason EvictReason
 	var evicted bool
@@ -139,7 +146,7 @@ func (s *shard[K, V]) setNX(key K, value V, ttl time.Duration) bool {
 }
 
 func (s *shard[K, V]) touch(key K, ttl time.Duration) bool {
-	now := nowMono(s.epoch)
+	now := nowMs(s.epoch)
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -215,13 +222,13 @@ func (s *shard[K, V]) get(key K) (V, time.Duration, bool) {
 		return zero, 0, false
 	}
 	if e.expireAt > 0 {
-		now := nowMono(s.epoch)
+		now := nowMs(s.epoch)
 		if now >= e.expireAt {
 			// Lazy expiration without upgrading to a write lock;
 			// the time wheel (or next write) removes the stale entry.
 			return zero, 0, false
 		}
-		return e.value, time.Duration(e.expireAt - now), true
+		return e.value, time.Duration(e.expireAt-now) * time.Millisecond, true
 	}
 	return e.value, NoTTL, true
 }
@@ -242,7 +249,7 @@ func (s *shard[K, V]) take(key K) (V, bool) {
 	s.maybeCompactOverflowLocked()
 	s.mu.Unlock()
 
-	if existing.expireAt > 0 && nowMono(s.epoch) >= existing.expireAt {
+	if existing.expireAt > 0 && nowMs(s.epoch) >= existing.expireAt {
 		if s.onEvict != nil {
 			s.onEvict(existing.value, EvictExpired)
 		}
@@ -277,7 +284,7 @@ func (s *shard[K, V]) delete(key K) {
 	s.mu.Unlock()
 
 	reason := EvictDeleted
-	if existing.expireAt > 0 && nowMono(s.epoch) >= existing.expireAt {
+	if existing.expireAt > 0 && nowMs(s.epoch) >= existing.expireAt {
 		reason = EvictExpired
 	}
 	s.onEvict(existing.value, reason)
@@ -292,7 +299,7 @@ func (s *shard[K, V]) close() {
 }
 
 func (s *shard[K, V]) clearAndClose(reason EvictReason, markClosed bool) {
-	now := nowMono(s.epoch)
+	now := nowMs(s.epoch)
 	var evicted []evictedEntry[V]
 
 	s.mu.Lock()
@@ -330,7 +337,7 @@ func (s *shard[K, V]) len() int {
 }
 
 func (s *shard[K, V]) snapshot() []kv[K, V] {
-	now := nowMono(s.epoch)
+	now := nowMs(s.epoch)
 	s.mu.RLock()
 	out := make([]kv[K, V], 0, len(s.items))
 	for k, e := range s.items {

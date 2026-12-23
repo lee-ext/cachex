@@ -10,7 +10,7 @@
   - Near-term TTLs (default: within 1 hour across 3600 x 1s slots) are placed directly into O(1) wheel slots. High-frequency overwrites within the same tick reuse the slot entry with zero zombie buildup.
   - Long TTLs beyond one wheel revolution are appended to an overflow slice in O(1) and lazily sorted in **descending** `expireAt` order on wheel revolution, popping promotable/expired items from the tail with `clear(s[cut:])` and `s = s[:cut]`.
   - Versioned entries (`version uint64`) eliminate O(N) removal scans on overwrite/delete, with automatic zombie compaction and lazy expiration on `Get`.
-- **Monotonic Clock**: Expiration timestamps are stored as `int64` nanosecond offsets from an epoch (`time.Since(epoch)`), avoiding `time.Time` pointer/GC overhead and NTP clock jumps.
+- **Monotonic Clock**: Expiration timestamps are stored as `int64` millisecond offsets from an epoch (`time.Since(epoch).Milliseconds()`), avoiding `time.Time` pointer/GC overhead and NTP clock jumps.
 - **Optional Bounded Capacity**: `WithMaxEntries(n)` uses Redis-style 5-key random sampling eviction (expired first, then earliest-expiring, then oldest) with zero extra memory overhead.
 - **Compile-Time Resource Cleanup (`EvictCache[K, V Evictable]`) & `Take`**: Plain `Cache[K, V]` accepts any `V` with zero eviction hook overhead (no reflection, no runtime type assertions). Use `NewEvict[K, V]` when `V` implements `Evictable` (`OnEvict(reason EvictReason)`) to guarantee lock-free, exactly-once cleanup on expiration, capacity eviction, deletion, replacement, or `Close()`. Use `Take(key)` to atomically remove and reclaim ownership without triggering `OnEvict`.
 

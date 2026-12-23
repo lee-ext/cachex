@@ -27,32 +27,32 @@ type overflowItem[K comparable] struct {
 // slots. Longer TTLs are appended to a lazily-sorted overflow slice kept in
 // descending expireAt order so expiring/promotable items pop from the tail.
 type timeWheel[K comparable] struct {
-	slots          [][]wheelItem[K]
-	tickNs         int64
-	startNs        int64
-	currentTick    int64
+	slots       [][]wheelItem[K]
+	tickMs      int64
+	startMs     int64
+	currentTick int64
 	overflow    []overflowItem[K]
 	sorted      bool
 }
 
-func newTimeWheel[K comparable](wheelSize int, tickNs, startNs int64) timeWheel[K] {
+func newTimeWheel[K comparable](wheelSize int, tickMs, startMs int64) timeWheel[K] {
 	return timeWheel[K]{
 		slots:   make([][]wheelItem[K], wheelSize),
-		tickNs:  tickNs,
-		startNs: startNs,
+		tickMs:  tickMs,
+		startMs: startMs,
 		sorted:  true,
 	}
 }
 
 func (w *timeWheel[K]) targetTick(expireAt int64) int64 {
-	diff := expireAt - w.startNs
+	diff := expireAt - w.startMs
 	if diff <= 0 {
 		return 0
 	}
-	if diff > math.MaxInt64-(w.tickNs-1) {
-		return math.MaxInt64 / w.tickNs
+	if diff > math.MaxInt64-(w.tickMs-1) {
+		return math.MaxInt64 / w.tickMs
 	}
-	return (diff + w.tickNs - 1) / w.tickNs
+	return (diff + w.tickMs - 1) / w.tickMs
 }
 
 func (w *timeWheel[K]) scheduledTick(expireAt int64) (tick int64, inWheel bool) {
@@ -87,10 +87,10 @@ func (w *timeWheel[K]) add(key K, version uint64, expireAt int64) bool {
 }
 
 func (w *timeWheel[K]) advance(now int64, onExpire func(key K, version uint64)) {
-	if now <= w.startNs {
+	if now <= w.startMs {
 		return
 	}
-	nowTick := (now - w.startNs) / w.tickNs
+	nowTick := (now - w.startMs) / w.tickMs
 	if nowTick <= w.currentTick {
 		return
 	}
@@ -144,10 +144,10 @@ func (w *timeWheel[K]) promoteOverflow(now int64, onExpire func(key K, version u
 	n := int64(len(w.slots))
 	windowTicks := w.currentTick + n
 	var windowEnd int64
-	if windowTicks > (math.MaxInt64-w.startNs)/w.tickNs {
+	if windowTicks > (math.MaxInt64-w.startMs)/w.tickMs {
 		windowEnd = math.MaxInt64
 	} else {
-		windowEnd = w.startNs + windowTicks*w.tickNs
+		windowEnd = w.startMs + windowTicks*w.tickMs
 	}
 
 	// Binary search for the first index where expireAt <= windowEnd.
@@ -221,6 +221,6 @@ func (w *timeWheel[K]) reset(now int64) {
 	}
 	w.shrinkOverflowIfEmpty()
 	w.sorted = true
-	w.startNs = now
+	w.startMs = now
 	w.currentTick = 0
 }

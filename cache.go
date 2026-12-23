@@ -87,7 +87,7 @@ func (c *Cache[K, V]) tickLoop(tickInterval time.Duration) {
 		case <-c.stopCh:
 			return
 		case <-ticker.C:
-			now := nowMono(c.epoch)
+			now := nowMs(c.epoch)
 			for i := range c.shards {
 				evictBuf = c.shards[i].onTick(now, evictBuf)
 			}
