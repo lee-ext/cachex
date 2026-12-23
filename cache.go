@@ -52,12 +52,12 @@ func New[K comparable, V any](options ...Option) *Cache[K, V] {
 	}
 
 	c.wg.Go(func() {
-		c.runExpiration(cfg.tickInterval)
+		c.tickLoop(cfg.tickInterval)
 	})
 	return c
 }
 
-func (c *Cache[K, V]) runExpiration(tickInterval time.Duration) {
+func (c *Cache[K, V]) tickLoop(tickInterval time.Duration) {
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 
