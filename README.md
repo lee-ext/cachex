@@ -19,7 +19,7 @@
 Requires Go 1.27.0 or later:
 
 ```sh
-go get github.com/lee-ext/cachex
+go get -u github.com/lee-ext/cachex
 ```
 
 ## Quick Start
