@@ -10,6 +10,8 @@ import (
 
 // Cache is a concurrent, sharded in-memory TTL cache backed by per-shard
 // sync.RWMutex, a single-layer time wheel, and an overflow lazily-sorted slice.
+// Cache accepts any value type V without invoking eviction callbacks.
+// For values that implement Evictable and need cleanup callbacks, use EvictCache.
 //
 // Always call Close when done to stop the background expiration goroutine.
 type Cache[K comparable, V any] struct {
@@ -19,7 +21,6 @@ type Cache[K comparable, V any] struct {
 	epoch         time.Time
 	defaultTTL    time.Duration
 	hasDefaultTTL bool
-	hasEvictHook  bool
 
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -27,15 +28,35 @@ type Cache[K comparable, V any] struct {
 	wg        sync.WaitGroup
 }
 
-// New creates and starts a new Cache with the given options.
+// EvictCache is a Cache whose values implement Evictable.
+// V.OnEvict is invoked outside shard locks (exactly once per entry) on
+// expiration, capacity eviction, deletion, replacement, or Close.
+// Use Take to remove an entry and transfer ownership without invoking OnEvict.
+type EvictCache[K comparable, V Evictable] struct {
+	*Cache[K, V]
+}
+
+// New creates and starts a new Cache for any value type V.
 func New[K comparable, V any](options ...Option) *Cache[K, V] {
+	return newCache[K, V](nil, options)
+}
+
+// NewEvict creates and starts a new EvictCache whose values implement Evictable.
+func NewEvict[K comparable, V Evictable](options ...Option) *EvictCache[K, V] {
+	return &EvictCache[K, V]{
+		Cache: newCache[K, V](func(value V, reason EvictReason) {
+			value.OnEvict(reason)
+		}, options),
+	}
+}
+
+func newCache[K comparable, V any](onEvict func(V, EvictReason), options []Option) *Cache[K, V] {
 	cfg := buildConfig(options)
 	epoch := time.Now()
 	maxPerShard := 0
 	if cfg.maxEntries > 0 {
 		maxPerShard = max(1, (cfg.maxEntries+cfg.shards-1)/cfg.shards)
 	}
-	evictHook := hasEvictHook[V]()
 
 	c := &Cache[K, V]{
 		seed:          maphash.MakeSeed(),
@@ -44,11 +65,10 @@ func New[K comparable, V any](options ...Option) *Cache[K, V] {
 		epoch:         epoch,
 		defaultTTL:    cfg.defaultTTL,
 		hasDefaultTTL: cfg.hasDefaultTTL,
-		hasEvictHook:  evictHook,
 		stopCh:        make(chan struct{}),
 	}
 	for i := range c.shards {
-		c.shards[i].init(epoch, cfg, maxPerShard, evictHook)
+		c.shards[i].init(epoch, cfg, maxPerShard, onEvict)
 	}
 
 	c.wg.Go(func() {

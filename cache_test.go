@@ -633,7 +633,7 @@ func (r *trackedResource) OnEvict(reason EvictReason) {
 
 func TestEvictableReasons(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := New[string, *trackedResource](
+		c := NewEvict[string, *trackedResource](
 			WithShards(1),
 			WithTickInterval(time.Second),
 			WithWheelSize(60),
@@ -701,8 +701,8 @@ func TestEvictableReasons(t *testing.T) {
 
 func TestEvictableReentrantNoDeadlock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var c *Cache[string, *trackedResource]
-		c = New[string, *trackedResource](
+		var c *EvictCache[string, *trackedResource]
+		c = NewEvict[string, *trackedResource](
 			WithShards(1),
 			WithTickInterval(time.Second),
 			WithWheelSize(16),
@@ -732,25 +732,22 @@ func TestEvictableReentrantNoDeadlock(t *testing.T) {
 	})
 }
 
-func TestEvictableInterfaceValue(t *testing.T) {
-	c := New[string, any](WithShards(4), WithDefaultTTL(NoTTL))
-	defer c.Close()
+func TestPlainCacheDoesNotInvokeOnEvict(t *testing.T) {
+	c := New[string, *trackedResource](WithShards(4), WithDefaultTTL(NoTTL))
 
-	res := &trackedResource{name: "boxed"}
+	res := &trackedResource{name: "plain"}
 	c.Set("res", res)
-	c.Set("plain", "hello")
-
-	c.Delete("plain")
 	c.Delete("res")
+	c.Close()
 
-	if res.calls.Load() != 1 || EvictReason(res.reason.Load()) != EvictDeleted {
-		t.Fatalf("boxed resource: calls=%d reason=%v, want 1 deleted", res.calls.Load(), EvictReason(res.reason.Load()))
+	if res.calls.Load() != 0 {
+		t.Fatalf("plain Cache must not invoke OnEvict, got %d calls", res.calls.Load())
 	}
 }
 
 func TestEvictFunc(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := New[string, EvictFunc](
+		c := NewEvict[string, EvictFunc](
 			WithShards(1),
 			WithTickInterval(time.Second),
 			WithWheelSize(16),
@@ -778,7 +775,7 @@ func TestEvictFunc(t *testing.T) {
 
 func TestTakeTransfersOwnershipWithoutOnEvict(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := New[string, *trackedResource](
+		c := NewEvict[string, *trackedResource](
 			WithShards(1),
 			WithTickInterval(10*time.Second),
 			WithWheelSize(16),
@@ -818,7 +815,7 @@ func TestTakeTransfersOwnershipWithoutOnEvict(t *testing.T) {
 }
 
 func TestConcurrentClosePreventsOrphanEntries(t *testing.T) {
-	c := New[int, *trackedResource](WithShards(8), WithTickInterval(5*time.Millisecond), WithDefaultTTL(time.Minute))
+	c := NewEvict[int, *trackedResource](WithShards(8), WithTickInterval(5*time.Millisecond), WithDefaultTTL(time.Minute))
 
 	var wg sync.WaitGroup
 	for g := range 8 {

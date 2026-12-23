@@ -1,7 +1,5 @@
 package cachex
 
-import "reflect"
-
 // EvictReason describes why a cache entry was removed.
 type EvictReason uint8
 
@@ -37,11 +35,11 @@ func (r EvictReason) String() string {
 	}
 }
 
-// Evictable can be implemented by cached value types V to release resources
-// when an entry leaves the cache.
+// Evictable is implemented by value types stored in EvictCache to release
+// resources when an entry leaves the cache.
 //
-// OnEvict is always invoked outside shard locks (safe to call back into Cache)
-// and is guaranteed to run at most once per stored entry. Keep OnEvict
+// OnEvict is always invoked outside shard locks (safe to call back into the
+// cache) and is guaranteed to run at most once per stored entry. Keep OnEvict
 // lightweight and non-blocking; offload slow I/O to another goroutine.
 type Evictable interface {
 	OnEvict(reason EvictReason)
@@ -60,21 +58,4 @@ func (f EvictFunc) OnEvict(reason EvictReason) {
 type evictedEntry[V any] struct {
 	value  V
 	reason EvictReason
-}
-
-func hasEvictHook[V any]() bool {
-	var zero V
-	if _, ok := any(zero).(Evictable); ok {
-		return true
-	}
-	// If V is itself an interface type (e.g. any), concrete values stored in it
-	// may implement Evictable dynamically.
-	t := reflect.TypeFor[V]()
-	return t != nil && t.Kind() == reflect.Interface
-}
-
-func notifyEvict[V any](value V, reason EvictReason) {
-	if e, ok := any(value).(Evictable); ok {
-		e.OnEvict(reason)
-	}
 }

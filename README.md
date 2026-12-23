@@ -12,7 +12,7 @@
   - Versioned entries (`version uint64`) eliminate O(N) removal scans on overwrite/delete, with automatic zombie compaction and lazy expiration on `Get`.
 - **Monotonic Clock**: Expiration timestamps are stored as `int64` nanosecond offsets from an epoch (`time.Since(epoch)`), avoiding `time.Time` pointer/GC overhead and NTP clock jumps.
 - **Optional Bounded Capacity**: `WithMaxEntries(n)` uses Redis-style 5-key random sampling eviction (expired first, then earliest-expiring, then oldest) with zero extra memory overhead.
-- **Resource Cleanup (`Evictable` / `EvictFunc`) & `Take`**: If `V` implements `OnEvict(reason EvictReason)`, it is invoked outside shard locks (exactly once per entry) on expiration, capacity eviction, deletion, replacement, or `Close()`. Use `Take(key)` to atomically remove and reclaim ownership without triggering `OnEvict`. Plain value types incur zero overhead.
+- **Compile-Time Resource Cleanup (`EvictCache[K, V Evictable]`) & `Take`**: Plain `Cache[K, V]` accepts any `V` with zero eviction hook overhead (no reflection, no runtime type assertions). Use `NewEvict[K, V]` when `V` implements `Evictable` (`OnEvict(reason EvictReason)`) to guarantee lock-free, exactly-once cleanup on expiration, capacity eviction, deletion, replacement, or `Close()`. Use `Take(key)` to atomically remove and reclaim ownership without triggering `OnEvict`.
 
 ## Install
 
@@ -65,12 +65,12 @@ func main() {
 > - Passing `0` or any other non-positive duration to `*WithTTL` treats the entry as immediately expired (not stored / deletes any existing entry).
 > - Calling `Set`, `SetNX`, or `Touch` without configuring `WithDefaultTTL` panics (fail-fast).
 
-## Keyed Delayed Tasks (`EvictFunc` + `Take`)
+## Keyed Delayed Tasks (`EvictCache` + `EvictFunc` + `Take`)
 
-Because `cachex` shares a single `time.Ticker` across a sharded time wheel, `Cache[K, EvictFunc]` doubles as a lightweight keyed delayed-task scheduler—with O(1) schedule, reschedule/debounce (`TouchWithTTL`), silent cancel (`Take`), and graceful shutdown (`Close`):
+Because `cachex` shares a single `time.Ticker` across a sharded time wheel, `EvictCache[K, EvictFunc]` doubles as a lightweight keyed delayed-task scheduler—with O(1) schedule, reschedule/debounce (`TouchWithTTL`), silent cancel (`Take`), and graceful shutdown (`Close`):
 
 ```go
-tasks := cachex.New[string, cachex.EvictFunc](
+tasks := cachex.NewEvict[string, cachex.EvictFunc](
 	cachex.WithTickInterval(100 * time.Millisecond),
 	cachex.WithWheelSize(600), // 1m near-term window; longer delays use overflow
 )
