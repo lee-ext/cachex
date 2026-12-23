@@ -103,6 +103,31 @@ BenchmarkCacheParallelGet-12          11.47 ns/op    0 B/op    0 allocs/op
 BenchmarkCacheParallelHotKeyGet-12    51.62 ns/op    0 B/op    0 allocs/op
 ```
 
+### Delayed Tasks: `cachex` vs `time.AfterFunc` (100,000 tasks)
+
+Measured on Apple M6 (Go 1.27.5) with 100,000 keyed delayed tasks (`cachex`: 32 shards, `100ms` tick x 600 slots vs `map[int]*time.Timer` + `sync.Mutex` + `time.AfterFunc`):
+
+| Metric | `cachex` | `map + Mutex + time.AfterFunc` |
+|---|---:|---:|
+| Heap memory (100k pending tasks) | **+8.82 MB** (93 B/task) | +16.27 MB (171 B/task) |
+| Live heap objects (GC scan pressure) | **+100,433** (~1 obj/task) | +200,261 (~2 objs/task) |
+| Burst expiration (100k simultaneous): peak goroutines | **4** | 78,314 |
+| Burst expiration (100k simultaneous): total time | **210.2 ms** | 217.1 ms |
+| Single-threaded schedule / reschedule / cancel | 205 / 87 / 63 ns/op | **124 / 29 / 30 ns/op** |
+
+`time.AfterFunc` is faster for small, uncontended, millisecond-precision timers, while `cachex` cuts memory and GC object count nearly in half, eliminates goroutine storms during burst expirations, and scales across cores via built-in sharding.
+
+## Comparison with Other Go Caches
+
+| Feature | `go-cache` | `ristretto` / `otter` | `bigcache` / `freecache` | `ttlcache` / `golang-lru` | **`cachex`** |
+|---|---|---|---|---|---|
+| **Focus** | Simple TTL cache | Max hit ratio (W-TinyLFU) | Off-GC `[]byte` ring buffer | Exact LRU / TTL | **Minimalist high-throughput TTL cache & delayed tasks** |
+| **Concurrency** | Single global `RWMutex` | Async write buffer + shards | Sharded locks | Global or sharded lock | **Sharded `RWMutex` + 64B cache-line padding** |
+| **Read-your-own-writes** | Yes | **No** (async/eventual) | Yes | Yes | **Yes (strong consistency, atomic `SetNX`/`Touch`/`Take`)** |
+| **Expiration** | Periodic **O(N) full scan** | Background buckets/queues | Ring overwrite / fixed TTL | Heap / linked list (pointer-heavy) | **Single-layer time wheel + descending lazy-sorted overflow** |
+| **Types & Serialization** | `any` (boxing) | Generics | `[]byte` only (needs marshal) | Generics | **Native `Cache[K comparable, V any]`, zero serialization** |
+| **Dependencies & Size** | Light, legacy | Heavy (thousands of LOC) | Medium | Light–medium | **0 dependencies, ~500 LOC** |
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
