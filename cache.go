@@ -9,7 +9,8 @@ import (
 )
 
 // Cache is a concurrent, sharded in-memory TTL cache backed by per-shard
-// sync.RWMutex, a single-layer time wheel, and an overflow lazily-sorted slice.
+// sync.RWMutex, a fixed 1-second time wheel with <= 5ms adaptive sub-tick
+// early wakeups, and an overflow lazily-sorted slice.
 // Cache accepts any value type V without invoking eviction callbacks.
 // For values that implement Evictable and need cleanup callbacks, use EvictCache.
 //
@@ -21,6 +22,9 @@ type Cache[K comparable, V any] struct {
 	epoch         time.Time
 	defaultTTL    time.Duration
 	hasDefaultTTL bool
+
+	nextWakeupMs atomic.Int64
+	wakeCh       chan struct{}
 
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -65,32 +69,97 @@ func newCache[K comparable, V any](onEvict func(V, EvictReason), options []Optio
 		epoch:         epoch,
 		defaultTTL:    cfg.defaultTTL,
 		hasDefaultTTL: cfg.hasDefaultTTL,
+		wakeCh:        make(chan struct{}, 1),
 		stopCh:        make(chan struct{}),
 	}
 	for i := range c.shards {
 		c.shards[i].init(epoch, cfg, maxPerShard, onEvict)
 	}
 
-	c.wg.Go(func() {
-		c.tickLoop(cfg.tickInterval)
-	})
+	c.wg.Go(c.tickLoop)
 	return c
 }
 
-func (c *Cache[K, V]) tickLoop(tickInterval time.Duration) {
-	ticker := time.NewTicker(tickInterval)
-	defer ticker.Stop()
+func (c *Cache[K, V]) notifyEarly(expireAt int64) {
+	next := c.nextWakeupMs.Load()
+	if next > 0 && expireAt >= next {
+		return
+	}
+	select {
+	case c.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Cache[K, V]) tickLoop() {
+	nextWheelMs := nowMs(c.epoch) + fixedTickMs
+	lastEarlyRunMs := int64(-minEarlyWakeStepMs)
+	timer := time.NewTimer(fixedTick)
+	defer timer.Stop()
 
 	var evictBuf []evictedEntry[V]
 	for {
+		now := nowMs(c.epoch)
+		wheelDue := now >= nextWheelMs
+		if wheelDue {
+			steps := (now-nextWheelMs)/fixedTickMs + 1
+			nextWheelMs += steps * fixedTickMs
+		}
+
+		earliest := nextWheelMs
+		ranEarly := false
+		for i := range c.shards {
+			s := &c.shards[i]
+			if wheelDue {
+				evictBuf = s.onWheelTick(now, evictBuf)
+			} else if ne := s.nextEarlyMs.Load(); ne > 0 && ne <= now {
+				evictBuf = s.onEarlyTick(now, evictBuf)
+				ranEarly = true
+			}
+			if ne := s.nextEarlyMs.Load(); ne > 0 && ne < earliest {
+				earliest = ne
+			}
+		}
+		if ranEarly {
+			lastEarlyRunMs = now
+		}
+
+		// Publish earliest wakeup target, then re-scan shards' nextEarlyMs
+		// (Dekker store-load ordering) so concurrent Sets never miss a wakeup.
+		c.nextWakeupMs.Store(earliest)
+		for i := range c.shards {
+			if ne := c.shards[i].nextEarlyMs.Load(); ne > 0 && ne < earliest {
+				earliest = ne
+				c.nextWakeupMs.Store(earliest)
+			}
+		}
+
+		fireMs := earliest
+		if fireMs < nextWheelMs {
+			// Coalesce bursty sub-5ms wakeups without starving or delaying nextWheelMs.
+			if minFire := lastEarlyRunMs + minEarlyWakeStepMs; fireMs < minFire {
+				fireMs = min(minFire, nextWheelMs)
+			}
+		}
+
+		delayMs := fireMs - nowMs(c.epoch)
+		if delayMs <= 0 {
+			select {
+			case <-c.stopCh:
+				return
+			default:
+				continue
+			}
+		}
+
+		timer.Reset(time.Duration(delayMs) * time.Millisecond)
+
 		select {
 		case <-c.stopCh:
 			return
-		case <-ticker.C:
-			now := nowMs(c.epoch)
-			for i := range c.shards {
-				evictBuf = c.shards[i].onTick(now, evictBuf)
-			}
+		case <-timer.C:
+		case <-c.wakeCh:
+			timer.Stop()
 		}
 	}
 }
@@ -121,7 +190,9 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
 	if c.closed.Load() {
 		return
 	}
-	c.shardFor(key).set(key, value, ttl)
+	if early := c.shardFor(key).set(key, value, ttl); early > 0 {
+		c.notifyEarly(early)
+	}
 }
 
 // SetNX stores key with value using the cache's default TTL only if key is not
@@ -141,7 +212,11 @@ func (c *Cache[K, V]) SetNXWithTTL(key K, value V, ttl time.Duration) bool {
 	if c.closed.Load() {
 		return false
 	}
-	return c.shardFor(key).setNX(key, value, ttl)
+	stored, early := c.shardFor(key).setNX(key, value, ttl)
+	if early > 0 {
+		c.notifyEarly(early)
+	}
+	return stored
 }
 
 // Touch renews the expiration of an existing live key using the cache's default TTL
@@ -160,7 +235,11 @@ func (c *Cache[K, V]) TouchWithTTL(key K, ttl time.Duration) bool {
 	if c.closed.Load() {
 		return false
 	}
-	return c.shardFor(key).touch(key, ttl)
+	ok, early := c.shardFor(key).touch(key, ttl)
+	if early > 0 {
+		c.notifyEarly(early)
+	}
+	return ok
 }
 
 // Get retrieves the value for key. It returns (zero, false) if the key is
@@ -248,8 +327,8 @@ func (c *Cache[K, V]) All() iter.Seq2[K, V] {
 }
 
 // Close stops the background expiration goroutine, clears all shards, and waits
-// for cleanup to complete. If V implements Evictable, remaining entries are
-// drained and notified with EvictClosed (or EvictExpired if already past their TTL).
+// for cleanup to complete. For EvictCache, remaining entries are drained and
+// notified with EvictClosed (or EvictExpired if already past their TTL).
 // Calling Close more than once is safe and idempotent.
 func (c *Cache[K, V]) Close() {
 	c.closeOnce.Do(func() {

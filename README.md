@@ -5,10 +5,11 @@
 ## Design
 
 - **Sharded `sync.RWMutex` + Cache-Line Padding**: Keys are partitioned across power-of-two shards using `hash/maphash.Comparable` (supporting any `K comparable` with hardware-accelerated hashing and zero third-party dependencies). Reads acquire only `RLock`—even single hot keys scale across all CPU cores without write-lock upgrades.
-- **Single Background Expiration Driver**: Only one lightweight background goroutine and one `time.Ticker` advance all shards' expiration wheels, avoiding per-shard goroutine overhead.
-- **Single-Layer Time Wheel + Overflow Lazily-Sorted Slice**:
-  - Near-term TTLs (default: within 1 hour across 3600 x 1s slots) are placed directly into O(1) wheel slots. High-frequency overwrites within the same tick reuse the slot entry with zero zombie buildup.
-  - Long TTLs beyond one wheel revolution are appended to an overflow slice in O(1) and lazily sorted in **descending** `expireAt` order on wheel revolution, popping promotable/expired items from the tail with `clear(s[cut:])` and `s = s[:cut]`.
+- **Single Adaptive Expiration Driver (Zero Tick Configuration, <= 5ms Precision)**: Only one lightweight background goroutine drives all shards on a fixed 1-second wheel tick (`m = 1000ms`). Entries expiring before the next wheel tick automatically schedule an early wakeup (`<= 5ms` coalescing window), so callers never need to tune a scan interval while sub-second and fractional-second expirations still fire within 5ms.
+- **3-Tier Time Wheel + Idle-Pre-Sorted Overflow Slice**:
+  - **Sub-second `near` slice**: Entries expiring before the next 1s tick live in a descending lazily-sorted slice popped from the tail in O(1) for `<= 5ms` accuracy.
+  - **Fixed 1s `slots`**: Medium-term TTLs (default: up to 1 hour across 3600 x 1s floor-indexed slots) land directly in O(1) wheel slots. High-frequency overwrites within the same 1s bucket reuse the slot entry with zero zombie buildup; fractional-second remainders promote seamlessly into `near` when their 1s slot arrives.
+  - **Long-term `overflow` slice**: TTLs beyond one wheel revolution append in O(1) and are **pre-sorted during idle ticks** (when no expiration occurred) in descending `expireAt` order, avoiding sort spikes during expiration bursts.
   - Versioned entries (`version uint64`) eliminate O(N) removal scans on overwrite/delete, with automatic zombie compaction and lazy expiration on `Get`.
 - **Monotonic Clock**: Expiration timestamps are stored as `int64` millisecond offsets from an epoch (`time.Since(epoch).Milliseconds()`), avoiding `time.Time` pointer/GC overhead and NTP clock jumps.
 - **Optional Bounded Capacity**: `WithMaxEntries(n)` uses Redis-style 5-key random sampling eviction (expired first, then earliest-expiring, then oldest) with zero extra memory overhead.
@@ -38,7 +39,6 @@ func main() {
 	c := cachex.New[string, string](
 		cachex.WithShards(32),
 		cachex.WithDefaultTTL(5*time.Minute),
-		cachex.WithTickInterval(time.Second),
 		cachex.WithWheelSize(3600),
 		cachex.WithMaxEntries(100_000),
 	)
@@ -67,12 +67,11 @@ func main() {
 
 ## Keyed Delayed Tasks (`EvictCache` + `EvictFunc` + `Take`)
 
-Because `cachex` shares a single `time.Ticker` across a sharded time wheel, `EvictCache[K, EvictFunc]` doubles as a lightweight keyed delayed-task scheduler—with O(1) schedule, reschedule/debounce (`TouchWithTTL`), silent cancel (`Take`), and graceful shutdown (`Close`):
+Because `cachex` shares a single adaptive timer across a 3-tier sharded time wheel (`<= 5ms` precision, no tick interval to configure), `EvictCache[K, EvictFunc]` doubles as a lightweight keyed delayed-task scheduler—with O(1) schedule, reschedule/debounce (`TouchWithTTL`), silent cancel (`Take`), and graceful shutdown (`Close`):
 
 ```go
 tasks := cachex.NewEvict[string, cachex.EvictFunc](
-	cachex.WithTickInterval(100 * time.Millisecond),
-	cachex.WithWheelSize(600), // 1m near-term window; longer delays use overflow
+	cachex.WithWheelSize(600), // 10m 1s-slot wheel; longer delays use overflow
 )
 defer tasks.Close()
 
@@ -105,7 +104,7 @@ BenchmarkCacheParallelHotKeyGet-12    51.62 ns/op    0 B/op    0 allocs/op
 
 ### Delayed Tasks: `cachex` vs `time.AfterFunc` (100,000 tasks)
 
-Measured on Apple M6 (Go 1.27.5) with 100,000 keyed delayed tasks (`cachex`: 32 shards, `100ms` tick x 600 slots vs `map[int]*time.Timer` + `sync.Mutex` + `time.AfterFunc`):
+Measured on Apple M6 (Go 1.27.5) with 100,000 keyed delayed tasks (`cachex`: 32 shards, 600-slot wheel vs `map[int]*time.Timer` + `sync.Mutex` + `time.AfterFunc`):
 
 | Metric | `cachex` | `map + Mutex + time.AfterFunc` |
 |---|---:|---:|
@@ -124,7 +123,7 @@ Measured on Apple M6 (Go 1.27.5) with 100,000 keyed delayed tasks (`cachex`: 32 
 | **Focus** | Simple TTL cache | Max hit ratio (W-TinyLFU) | Off-GC `[]byte` ring buffer | Exact LRU / TTL | **Minimalist high-throughput TTL cache & delayed tasks** |
 | **Concurrency** | Single global `RWMutex` | Async write buffer + shards | Sharded locks | Global or sharded lock | **Sharded `RWMutex` + 64B cache-line padding** |
 | **Read-your-own-writes** | Yes | **No** (async/eventual) | Yes | Yes | **Yes (strong consistency, atomic `SetNX`/`Touch`/`Take`)** |
-| **Expiration** | Periodic **O(N) full scan** | Background buckets/queues | Ring overwrite / fixed TTL | Heap / linked list (pointer-heavy) | **Single-layer time wheel + descending lazy-sorted overflow** |
+| **Expiration** | Periodic **O(N) full scan** | Background buckets/queues | Ring overwrite / fixed TTL | Heap / linked list (pointer-heavy) | **3-tier time wheel (<= 5ms near queue + 1s slots + idle-pre-sorted overflow)** |
 | **Types & Serialization** | `any` (boxing) | Generics | `[]byte` only (needs marshal) | Generics | **Native `Cache[K comparable, V any]`, zero serialization** |
 | **Dependencies & Size** | Light, legacy | Heavy (thousands of LOC) | Medium | Light–medium | **0 dependencies, ~500 LOC** |
 

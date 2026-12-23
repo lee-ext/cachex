@@ -8,29 +8,29 @@ const (
 	// treats the entry as immediately expired (not stored / deleted).
 	NoTTL time.Duration = -1
 
-	defaultShards       = 32
-	maxShards           = 1024
-	defaultTickInterval = time.Second
-	defaultWheelSize    = 3600
+	defaultShards      = 32
+	maxShards          = 1024
+	defaultWheelSize   = 3600 // 3600 x 1s = 1 hour near-term wheel window
+	fixedTickMs        = 1000 // fixed 1s time-wheel tick interval (m = 1000ms)
+	fixedTick          = time.Second
+	minEarlyWakeStepMs = 5 // coalesce sub-5ms early wakeups to keep error <= 5ms
 )
 
 type config struct {
 	shards        int
-	tickInterval  time.Duration
 	wheelSize     int
 	maxEntries    int
 	defaultTTL    time.Duration
 	hasDefaultTTL bool
 }
 
-// Option configures a Cache.
+// Option configures a Cache or EvictCache.
 type Option func(*config)
 
 func defaultConfig() config {
 	return config{
-		shards:       defaultShards,
-		tickInterval: defaultTickInterval,
-		wheelSize:    defaultWheelSize,
+		shards:    defaultShards,
+		wheelSize: defaultWheelSize,
 	}
 }
 
@@ -42,11 +42,6 @@ func buildConfig(options []Option) config {
 		}
 	}
 	cfg.shards = normalizeShards(cfg.shards)
-	if cfg.tickInterval <= 0 {
-		cfg.tickInterval = defaultTickInterval
-	} else if cfg.tickInterval < time.Millisecond {
-		cfg.tickInterval = time.Millisecond
-	}
 	if cfg.wheelSize <= 0 {
 		cfg.wheelSize = defaultWheelSize
 	}
@@ -82,16 +77,9 @@ func WithShards(n int) Option {
 	}
 }
 
-// WithTickInterval sets the time wheel tick granularity (minimum 1ms). Default is 1s.
-func WithTickInterval(d time.Duration) Option {
-	return func(c *config) {
-		c.tickInterval = d
-	}
-}
-
-// WithWheelSize sets the number of slots in each shard's single-layer time wheel.
-// Entries with TTL beyond wheelSize * tickInterval are stored in the overflow
-// lazily-sorted slice. Default is 3600 (1 hour at 1s tick).
+// WithWheelSize sets the number of 1-second slots in each shard's time wheel.
+// Entries expiring beyond wheelSize seconds are stored in the overflow
+// lazily-sorted slice. Default is 3600 (1 hour).
 func WithWheelSize(slots int) Option {
 	return func(c *config) {
 		c.wheelSize = slots
@@ -110,7 +98,7 @@ func WithMaxEntries(n int) Option {
 
 // WithDefaultTTL sets the default TTL used by Set, SetNX, and Touch when no
 // explicit TTL is provided. Pass a positive duration or NoTTL (-1).
-// Passing 0 or any other non-positive duration panics in New.
+// Passing 0 or any other non-positive duration panics in New/NewEvict.
 // If WithDefaultTTL is not configured, calling Set, SetNX, or Touch panics.
 func WithDefaultTTL(d time.Duration) Option {
 	return func(c *config) {

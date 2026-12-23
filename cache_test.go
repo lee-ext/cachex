@@ -53,7 +53,6 @@ func TestDefaultTTL(t *testing.T) {
 		c := New[string, string](
 			WithShards(1),
 			WithDefaultTTL(5*time.Second),
-			WithTickInterval(time.Second),
 			WithWheelSize(60),
 		)
 		defer c.Close()
@@ -138,26 +137,133 @@ func TestComparableStructKey(t *testing.T) {
 	}
 }
 
-func TestLazyExpiration(t *testing.T) {
+func TestLazyExpirationBeforeTick(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := New[string, string](
-			WithShards(1),
-			WithTickInterval(10*time.Second),
+		// Test shard lazy expiration directly without running the background loop.
+		var s shard[string, string]
+		s.init(time.Now(), defaultConfig(), 0, nil)
+
+		s.set("k", "v", 500*time.Millisecond)
+		if v, _, ok := s.get("k"); !ok || v != "v" {
+			t.Fatalf("expected live key before TTL, got (%q, %v)", v, ok)
+		}
+
+		time.Sleep(500 * time.Millisecond)
+		synctest.Wait()
+
+		if _, _, ok := s.get("k"); ok {
+			t.Fatal("expected expired key to be rejected lazily on Get")
+		}
+	})
+}
+
+func TestSubTickPrecisionWithin5ms(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 10s wheel window: tests near (<1s), wheel (1..10s), and overflow (>10s).
+		c := NewEvict[string, EvictFunc](
+			WithShards(4),
+			WithWheelSize(10),
+		)
+		defer c.Close()
+
+		ttls := []time.Duration{
+			20 * time.Millisecond,
+			50 * time.Millisecond,
+			350 * time.Millisecond,
+			1250 * time.Millisecond,
+			3250 * time.Millisecond,
+			12350 * time.Millisecond, // lands in overflow, then wheel, then near
+		}
+
+		start := time.Now()
+		firedAt := make([]atomic.Int64, len(ttls))
+		for i, ttl := range ttls {
+			idx := i
+			c.SetWithTTL(fmt.Sprintf("k-%d", i), func(reason EvictReason) {
+				if reason == EvictExpired {
+					firedAt[idx].Store(time.Since(start).Milliseconds())
+				}
+			}, ttl)
+		}
+
+		time.Sleep(13 * time.Second)
+		synctest.Wait()
+
+		for i, ttl := range ttls {
+			wantMs := ttl.Milliseconds()
+			gotMs := firedAt[i].Load()
+			if gotMs < wantMs || gotMs-wantMs > 5 {
+				t.Fatalf("ttl %v: fired at %dms, want [%dms, %dms]", ttl, gotMs, wantMs, wantMs+5)
+			}
+		}
+	})
+}
+
+func TestBurstShortTTLsCoalescedWithin5ms(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewEvict[int, EvictFunc](
+			WithShards(8),
 			WithWheelSize(16),
 		)
 		defer c.Close()
 
-		c.SetWithTTL("k", "v", 500*time.Millisecond)
-		if v, ok := c.Get("k"); !ok || v != "v" {
-			t.Fatalf("expected live key before TTL, got (%q, %v)", v, ok)
+		const count = 200
+		start := time.Now()
+		firedAt := make([]atomic.Int64, count)
+		for i := range count {
+			idx := i
+			ttl := time.Duration(i+1) * time.Millisecond
+			c.SetWithTTL(i, func(reason EvictReason) {
+				if reason == EvictExpired {
+					firedAt[idx].Store(time.Since(start).Milliseconds())
+				}
+			}, ttl)
 		}
 
-		// Advance past TTL, well before the 10s wheel tick fires.
-		time.Sleep(600 * time.Millisecond)
+		time.Sleep(250 * time.Millisecond)
 		synctest.Wait()
 
-		if _, ok := c.Get("k"); ok {
-			t.Fatal("expected expired key to be rejected lazily on Get")
+		for i := range count {
+			wantMs := int64(i + 1)
+			gotMs := firedAt[i].Load()
+			if gotMs < wantMs || gotMs-wantMs > 5 {
+				t.Fatalf("item %d (ttl=%dms): fired at %dms, want [%dms, %dms]", i, wantMs, gotMs, wantMs, wantMs+5)
+			}
+		}
+	})
+}
+
+func TestIdleTickPreSortsOverflow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 60s wheel window.
+		c := New[string, string](
+			WithShards(1),
+			WithWheelSize(60),
+		)
+		defer c.Close()
+
+		// Add unsorted long-TTL entries (> 60s) into overflow.
+		c.SetWithTTL("long3", "3", 3*time.Hour)
+		c.SetWithTTL("long1", "1", 1*time.Hour)
+		c.SetWithTTL("long2", "2", 2*time.Hour)
+
+		s := &c.shards[0]
+		s.mu.RLock()
+		initiallySorted := s.wheel.overflowSorted
+		s.mu.RUnlock()
+		if initiallySorted {
+			t.Fatal("expected overflowSorted=false immediately after inserting long-TTL entries")
+		}
+
+		// Advance 35 idle ticks (well before the 60s wheel revolution).
+		time.Sleep(35 * time.Second)
+		synctest.Wait()
+
+		s.mu.RLock()
+		sortedBeforeRev := s.wheel.overflowSorted
+		s.mu.RUnlock()
+		if !sortedBeforeRev {
+			t.Fatal("expected idle wheel tick to pre-sort overflow before revolution")
 		}
 	})
 }
@@ -166,7 +272,6 @@ func TestTimeWheelProactiveExpiration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := New[string, int](
 			WithShards(1),
-			WithTickInterval(time.Second),
 			WithWheelSize(10),
 		)
 		defer c.Close()
@@ -176,12 +281,11 @@ func TestTimeWheelProactiveExpiration(t *testing.T) {
 			t.Fatalf("Get(short) = (%d, %v), want (100, true)", v, ok)
 		}
 
-		time.Sleep(4 * time.Second)
+		time.Sleep(3010 * time.Millisecond)
 		synctest.Wait()
 
-		// Verify the time wheel tick actually deleted the entry from the shard map.
 		if got := c.Len(); got != 0 {
-			t.Fatalf("Len() = %d, want 0 after wheel tick", got)
+			t.Fatalf("Len() = %d, want 0 after expiration", got)
 		}
 		if _, ok := c.Get("short"); ok {
 			t.Fatal("expected key to be expired")
@@ -194,7 +298,6 @@ func TestOverflowLazySortAndPromotion(t *testing.T) {
 		// 1-minute wheel window (60 slots x 1s).
 		c := New[string, string](
 			WithShards(1),
-			WithTickInterval(time.Second),
 			WithWheelSize(60),
 		)
 		defer c.Close()
@@ -248,7 +351,6 @@ func TestOverwriteZombieDoesNotDeleteNewValue(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := New[string, string](
 			WithShards(1),
-			WithTickInterval(time.Second),
 			WithWheelSize(16),
 		)
 		defer c.Close()
@@ -282,7 +384,6 @@ func TestOverflowZombieCompaction(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := New[string, int](
 			WithShards(1),
-			WithTickInterval(time.Second),
 			WithWheelSize(10),
 		)
 		defer c.Close()
@@ -308,7 +409,7 @@ func TestOverflowZombieCompaction(t *testing.T) {
 
 func TestGetWithTTL(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := New[string, string](WithShards(1), WithTickInterval(time.Second), WithDefaultTTL(NoTTL))
+		c := New[string, string](WithShards(1), WithDefaultTTL(NoTTL))
 		defer c.Close()
 
 		c.Set("perm", "forever")
@@ -383,8 +484,7 @@ func TestAllIterator(t *testing.T) {
 func TestCloseIdempotentAndSafe(t *testing.T) {
 	c := New[string, int](
 		WithShards(8),
-		WithTickInterval(10*time.Millisecond),
-		WithDefaultTTL(time.Second),
+		WithDefaultTTL(100*time.Millisecond),
 	)
 
 	var wg sync.WaitGroup
@@ -442,7 +542,6 @@ func TestSameTickOverwriteReusesWheelSlot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := New[string, int](
 			WithShards(1),
-			WithTickInterval(time.Second),
 			WithWheelSize(60),
 			WithDefaultTTL(10*time.Second),
 		)
@@ -452,7 +551,7 @@ func TestSameTickOverwriteReusesWheelSlot(t *testing.T) {
 			c.Set("hot", i)
 		}
 
-		// All 1000 overwrites in the same tick should reuse a single wheel slot entry.
+		// All 1000 overwrites in the same 1s bucket should reuse a single wheel slot entry.
 		s := &c.shards[0]
 		s.mu.RLock()
 		totalWheelItems := 0
@@ -468,7 +567,7 @@ func TestSameTickOverwriteReusesWheelSlot(t *testing.T) {
 			t.Fatalf("Get(hot) = (%d, %v), want (999, true)", v, ok)
 		}
 
-		time.Sleep(11 * time.Second)
+		time.Sleep(10010 * time.Millisecond)
 		synctest.Wait()
 		if _, ok := c.Get("hot"); ok {
 			t.Fatal("expected hot key to expire after TTL")
@@ -480,7 +579,6 @@ func TestSetNX(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := New[string, string](
 			WithShards(1),
-			WithTickInterval(10*time.Second),
 			WithWheelSize(16),
 		)
 		defer c.Close()
@@ -495,8 +593,7 @@ func TestSetNX(t *testing.T) {
 			t.Fatalf("Get(msg:1) = (%q, %v), want (first, true)", v, ok)
 		}
 
-		// After lazy expiration (before wheel tick), SetNXWithTTL must succeed again.
-		time.Sleep(1500 * time.Millisecond)
+		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
 
 		if !c.SetNXWithTTL("msg:1", "second", 5*time.Second) {
@@ -512,7 +609,6 @@ func TestTouch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := New[string, string](
 			WithShards(1),
-			WithTickInterval(time.Second),
 			WithWheelSize(60),
 		)
 		defer c.Close()
@@ -591,7 +687,6 @@ func TestOverflowShrinkOnEmpty(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := New[int, int](
 			WithShards(1),
-			WithTickInterval(time.Second),
 			WithWheelSize(10),
 			WithDefaultTTL(time.Minute),
 		)
@@ -635,7 +730,6 @@ func TestEvictableReasons(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := NewEvict[string, *trackedResource](
 			WithShards(1),
-			WithTickInterval(time.Second),
 			WithWheelSize(60),
 			WithMaxEntries(3),
 		)
@@ -660,7 +754,7 @@ func TestEvictableReasons(t *testing.T) {
 
 		// 3. EvictExpired (proactive wheel tick)
 		c.SetWithTTL("exp", rExpired, 2*time.Second)
-		time.Sleep(3 * time.Second)
+		time.Sleep(2010 * time.Millisecond)
 		synctest.Wait()
 		if rExpired.calls.Load() != 1 || EvictReason(rExpired.reason.Load()) != EvictExpired {
 			t.Fatalf("rExpired: calls=%d reason=%v, want 1 expired", rExpired.calls.Load(), EvictReason(rExpired.reason.Load()))
@@ -704,7 +798,6 @@ func TestEvictableReentrantNoDeadlock(t *testing.T) {
 		var c *EvictCache[string, *trackedResource]
 		c = NewEvict[string, *trackedResource](
 			WithShards(1),
-			WithTickInterval(time.Second),
 			WithWheelSize(16),
 		)
 		defer c.Close()
@@ -719,8 +812,8 @@ func TestEvictableReentrantNoDeadlock(t *testing.T) {
 			},
 		}
 
-		c.SetWithTTL("k", res, 2*time.Second)
-		time.Sleep(3 * time.Second)
+		c.SetWithTTL("k", res, 1500*time.Millisecond)
+		time.Sleep(1510 * time.Millisecond)
 		synctest.Wait()
 
 		if res.calls.Load() != 1 {
@@ -749,9 +842,8 @@ func TestEvictFunc(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := NewEvict[string, EvictFunc](
 			WithShards(1),
-			WithTickInterval(time.Second),
 			WithWheelSize(16),
-			WithDefaultTTL(2*time.Second),
+			WithDefaultTTL(250*time.Millisecond),
 		)
 		defer c.Close()
 
@@ -764,7 +856,7 @@ func TestEvictFunc(t *testing.T) {
 		// Nil EvictFunc must not panic on eviction.
 		c.Set("nil", nil)
 
-		time.Sleep(3 * time.Second)
+		time.Sleep(260 * time.Millisecond)
 		synctest.Wait()
 
 		if calls.Load() != 1 || EvictReason(gotReason.Load()) != EvictExpired {
@@ -777,7 +869,6 @@ func TestTakeTransfersOwnershipWithoutOnEvict(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := NewEvict[string, *trackedResource](
 			WithShards(1),
-			WithTickInterval(10*time.Second),
 			WithWheelSize(16),
 		)
 		defer c.Close()
@@ -799,23 +890,27 @@ func TestTakeTransfersOwnershipWithoutOnEvict(t *testing.T) {
 			t.Fatal("expected second Take to return false")
 		}
 
-		// Take on a lazily expired entry returns (nil, false) and fires EvictExpired once.
+		// Test shard.take on a lazily expired entry directly (before background tick).
+		var s shard[string, *trackedResource]
+		s.init(time.Now(), defaultConfig(), 0, func(v *trackedResource, r EvictReason) {
+			v.OnEvict(r)
+		})
 		expired := &trackedResource{name: "expired"}
-		c.SetWithTTL("exp", expired, time.Second)
-		time.Sleep(2 * time.Second)
+		s.set("exp", expired, time.Second)
+		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
 
-		if got, ok := c.Take("exp"); ok || got != nil {
-			t.Fatalf("Take(exp) = (%v, %v), want (nil, false)", got, ok)
+		if got, ok := s.take("exp"); ok || got != nil {
+			t.Fatalf("take(exp) = (%v, %v), want (nil, false)", got, ok)
 		}
 		if expired.calls.Load() != 1 || EvictReason(expired.reason.Load()) != EvictExpired {
-			t.Fatalf("expired Take: calls=%d reason=%v, want 1 expired", expired.calls.Load(), EvictReason(expired.reason.Load()))
+			t.Fatalf("expired take: calls=%d reason=%v, want 1 expired", expired.calls.Load(), EvictReason(expired.reason.Load()))
 		}
 	})
 }
 
 func TestConcurrentClosePreventsOrphanEntries(t *testing.T) {
-	c := NewEvict[int, *trackedResource](WithShards(8), WithTickInterval(5*time.Millisecond), WithDefaultTTL(time.Minute))
+	c := NewEvict[int, *trackedResource](WithShards(8), WithDefaultTTL(time.Minute))
 
 	var wg sync.WaitGroup
 	for g := range 8 {

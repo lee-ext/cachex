@@ -8,7 +8,17 @@ import (
 
 const (
 	slotShrinkCapThreshold = 4096
-	overflowCompactMinLen  = 64
+	sliceCompactMinLen     = 64
+	preSortWindowTicks     = 10 // pre-sort overflow during idle ticks near revolution
+	preSortCooldownTicks   = 30 // minimum ticks between idle overflow pre-sorts
+)
+
+type scheduleTier uint8
+
+const (
+	tierNear scheduleTier = iota + 1
+	tierWheel
+	tierOverflow
 )
 
 type wheelItem[K comparable] struct {
@@ -16,110 +26,147 @@ type wheelItem[K comparable] struct {
 	version uint64
 }
 
-type overflowItem[K comparable] struct {
+type expireItem[K comparable] struct {
 	key      K
 	version  uint64
 	expireAt int64
 }
 
-// timeWheel manages TTL expirations for a single shard.
-// Near-term expirations (within one full wheel revolution) live in O(1) wheel
-// slots. Longer TTLs are appended to a lazily-sorted overflow slice kept in
-// descending expireAt order so expiring/promotable items pop from the tail.
+// timeWheel manages TTL expirations for a single shard using three tiers:
+//  1. near:     entries expiring before the next 1s wheel tick (lazily sorted
+//     descending by expireAt so earliest items pop from the tail for <= 5ms accuracy).
+//  2. slots:    fixed 1s floor-indexed wheel slots for medium-term TTLs (up to
+//     wheelSize seconds). On slot drain, entries with remaining sub-second TTL
+//     are promoted into near using their latest expireAt from the shard map.
+//  3. overflow: entries beyond one wheel revolution (lazily sorted descending
+//     by expireAt; pre-sorted during idle ticks to avoid colliding with expirations).
 type timeWheel[K comparable] struct {
-	slots       [][]wheelItem[K]
-	tickMs      int64
-	startMs     int64
-	currentTick int64
-	overflow    []overflowItem[K]
-	sorted      bool
+	slots                [][]wheelItem[K]
+	tickMs               int64
+	startMs              int64
+	currentTick          int64
+	near                 []expireItem[K]
+	nearSorted           bool
+	overflow             []expireItem[K]
+	overflowSorted       bool
+	lastOverflowSortTick int64
 }
 
 func newTimeWheel[K comparable](wheelSize int, tickMs, startMs int64) timeWheel[K] {
 	return timeWheel[K]{
-		slots:   make([][]wheelItem[K], wheelSize),
-		tickMs:  tickMs,
-		startMs: startMs,
-		sorted:  true,
+		slots:          make([][]wheelItem[K], wheelSize),
+		tickMs:         tickMs,
+		startMs:        startMs,
+		nearSorted:     true,
+		overflowSorted: true,
 	}
 }
 
-func (w *timeWheel[K]) targetTick(expireAt int64) int64 {
+func (w *timeWheel[K]) bucket(expireAt int64) int64 {
 	diff := expireAt - w.startMs
 	if diff <= 0 {
 		return 0
 	}
-	if diff > math.MaxInt64-(w.tickMs-1) {
-		return math.MaxInt64 / w.tickMs
-	}
-	return (diff + w.tickMs - 1) / w.tickMs
+	return diff / w.tickMs
 }
 
-func (w *timeWheel[K]) scheduledTick(expireAt int64) (tick int64, inWheel bool) {
-	t := w.targetTick(expireAt)
-	delta := t - w.currentTick
+func (w *timeWheel[K]) classify(expireAt int64) (bucket int64, tier scheduleTier) {
+	b := w.bucket(expireAt)
+	delta := b - w.currentTick
 	if delta <= 0 {
-		t = w.currentTick + 1
-		delta = 1
+		return b, tierNear
 	}
 	if delta <= int64(len(w.slots)) {
-		return t, true
+		return b, tierWheel
 	}
-	return t, false
+	return b, tierOverflow
 }
 
-// add schedules (key, version) for expiration and reports whether it was placed
-// directly in a time-wheel slot (true) or in the overflow slice (false).
-func (w *timeWheel[K]) add(key K, version uint64, expireAt int64) bool {
-	t, inWheel := w.scheduledTick(expireAt)
-	if inWheel {
-		idx := int(t % int64(len(w.slots)))
+// add schedules (key, version, expireAt) into the appropriate tier and returns
+// which tier accepted the entry.
+func (w *timeWheel[K]) add(key K, version uint64, expireAt int64) scheduleTier {
+	b, tier := w.classify(expireAt)
+	switch tier {
+	case tierNear:
+		w.addNear(key, version, expireAt)
+	case tierWheel:
+		idx := int(b % int64(len(w.slots)))
 		w.slots[idx] = append(w.slots[idx], wheelItem[K]{key: key, version: version})
-		return true
+	default:
+		w.overflow = append(w.overflow, expireItem[K]{
+			key:      key,
+			version:  version,
+			expireAt: expireAt,
+		})
+		w.overflowSorted = false
 	}
-	w.overflow = append(w.overflow, overflowItem[K]{
+	return tier
+}
+
+func (w *timeWheel[K]) addNear(key K, version uint64, expireAt int64) {
+	w.near = append(w.near, expireItem[K]{
 		key:      key,
 		version:  version,
 		expireAt: expireAt,
 	})
-	w.sorted = false
-	return false
+	w.nearSorted = false
 }
 
-func (w *timeWheel[K]) advance(now int64, onExpire func(key K, version uint64)) {
+// advance advances the wheel up to now.
+// onSlotItem is called for each wheel slot entry; if it returns (expireAt, true)
+// with expireAt > now, the entry is promoted into the sub-tick near slice.
+// onExpire is called for overflow entries whose expireAt is already <= now.
+// It reports whether any slot or overflow promotion work occurred.
+func (w *timeWheel[K]) advance(
+	now int64,
+	onSlotItem func(key K, version uint64) (expireAt int64, promote bool),
+	onExpire func(key K, version uint64),
+) bool {
 	if now <= w.startMs {
-		return
+		return false
 	}
 	nowTick := (now - w.startMs) / w.tickMs
 	if nowTick <= w.currentTick {
-		return
+		return false
 	}
 	n := int64(len(w.slots))
+	didWork := false
 	if nowTick-w.currentTick >= n {
 		for i := range w.slots {
-			w.drainSlot(i, onExpire)
+			if w.drainSlot(i, onSlotItem) {
+				didWork = true
+			}
 		}
 		w.currentTick = nowTick
-		w.promoteOverflow(now, onExpire)
-		return
+		if w.promoteOverflow(now, onExpire) {
+			didWork = true
+		}
+		return didWork
 	}
 	for w.currentTick < nowTick {
 		w.currentTick++
 		idx := int(w.currentTick % n)
-		w.drainSlot(idx, onExpire)
+		if w.drainSlot(idx, onSlotItem) {
+			didWork = true
+		}
 		if w.currentTick%n == 0 {
-			w.promoteOverflow(now, onExpire)
+			if w.promoteOverflow(now, onExpire) {
+				didWork = true
+			}
 		}
 	}
+	return didWork
 }
 
-func (w *timeWheel[K]) drainSlot(idx int, onExpire func(key K, version uint64)) {
+func (w *timeWheel[K]) drainSlot(idx int, onSlotItem func(key K, version uint64) (int64, bool)) bool {
 	slot := w.slots[idx]
 	if len(slot) == 0 {
-		return
+		return false
 	}
 	for _, item := range slot {
-		onExpire(item.key, item.version)
+		if expireAt, promote := onSlotItem(item.key, item.version); promote {
+			w.addNear(item.key, item.version, expireAt)
+		}
 	}
 	clear(slot)
 	if cap(slot) > slotShrinkCapThreshold {
@@ -127,42 +174,95 @@ func (w *timeWheel[K]) drainSlot(idx int, onExpire func(key K, version uint64)) 
 	} else {
 		w.slots[idx] = slot[:0]
 	}
+	return true
 }
 
-func (w *timeWheel[K]) promoteOverflow(now int64, onExpire func(key K, version uint64)) {
-	if len(w.overflow) == 0 {
+// expireNear pops and expires all entries in near with expireAt <= now.
+// It reports whether any entries were popped.
+func (w *timeWheel[K]) expireNear(now int64, onExpire func(key K, version uint64)) bool {
+	if len(w.near) == 0 {
+		return false
+	}
+	if !w.nearSorted {
+		slices.SortFunc(w.near, compareExpireDesc[K])
+		w.nearSorted = true
+	}
+
+	cut := findExpireCut(w.near, now)
+	if cut == len(w.near) {
+		return false
+	}
+	for _, item := range w.near[cut:] {
+		onExpire(item.key, item.version)
+	}
+	clear(w.near[cut:])
+	w.near = w.near[:cut]
+	w.shrinkNearIfEmpty()
+	return true
+}
+
+// nextNearExpire returns the earliest live expireAt in near, dropping any
+// zombie entries at the tail. Returns 0 if near is empty.
+func (w *timeWheel[K]) nextNearExpire(isLive func(key K, version uint64) bool) int64 {
+	if len(w.near) == 0 {
+		return 0
+	}
+	if !w.nearSorted {
+		slices.SortFunc(w.near, compareExpireDesc[K])
+		w.nearSorted = true
+	}
+	for len(w.near) > 0 {
+		last := w.near[len(w.near)-1]
+		if isLive(last.key, last.version) {
+			return last.expireAt
+		}
+		w.near[len(w.near)-1] = expireItem[K]{}
+		w.near = w.near[:len(w.near)-1]
+	}
+	w.shrinkNearIfEmpty()
+	return 0
+}
+
+// maybePreSortOverflow sorts the overflow slice during idle wheel ticks so that
+// revolution-time promotion avoids colliding with expiration bursts.
+func (w *timeWheel[K]) maybePreSortOverflow() {
+	if w.overflowSorted || len(w.overflow) == 0 {
 		return
 	}
-	if !w.sorted {
-		slices.SortFunc(w.overflow, func(a, b overflowItem[K]) int {
-			// Descending by expireAt so the earliest expirations sit at the tail.
-			return cmp.Compare(b.expireAt, a.expireAt)
-		})
-		w.sorted = true
+	n := int64(len(w.slots))
+	ticksUntilRev := n - (w.currentTick % n)
+	if ticksUntilRev <= preSortWindowTicks || w.currentTick-w.lastOverflowSortTick >= preSortCooldownTicks {
+		w.sortOverflow()
+	}
+}
+
+func (w *timeWheel[K]) sortOverflow() {
+	slices.SortFunc(w.overflow, compareExpireDesc[K])
+	w.overflowSorted = true
+	w.lastOverflowSortTick = w.currentTick
+}
+
+func (w *timeWheel[K]) promoteOverflow(now int64, onExpire func(key K, version uint64)) bool {
+	if len(w.overflow) == 0 {
+		return false
+	}
+	if !w.overflowSorted {
+		w.sortOverflow()
 	}
 
 	n := int64(len(w.slots))
-	windowTicks := w.currentTick + n
+	// Promote items with bucket <= currentTick + n, i.e., expireAt < startMs + (currentTick + n + 1) * tickMs.
+	windowTicks := w.currentTick + n + 1
 	var windowEnd int64
 	if windowTicks > (math.MaxInt64-w.startMs)/w.tickMs {
 		windowEnd = math.MaxInt64
 	} else {
-		windowEnd = w.startMs + windowTicks*w.tickMs
+		windowEnd = w.startMs + windowTicks*w.tickMs - 1
 	}
 
-	// Binary search for the first index where expireAt <= windowEnd.
-	lo, hi := 0, len(w.overflow)
-	for lo < hi {
-		mid := int(uint(lo+hi) >> 1)
-		if w.overflow[mid].expireAt > windowEnd {
-			lo = mid + 1
-		} else {
-			hi = mid
-		}
-	}
-	cut := lo
+	cut := findExpireCut(w.overflow, windowEnd)
 	if cut == len(w.overflow) {
-		return
+		return false
 	}
 
 	for _, item := range w.overflow[cut:] {
@@ -170,17 +270,32 @@ func (w *timeWheel[K]) promoteOverflow(now int64, onExpire func(key K, version u
 			onExpire(item.key, item.version)
 			continue
 		}
-		t := w.targetTick(item.expireAt)
-		if t <= w.currentTick {
-			t = w.currentTick + 1
+		b := w.bucket(item.expireAt)
+		if b <= w.currentTick {
+			w.addNear(item.key, item.version, item.expireAt)
+			continue
 		}
-		idx := int(t % n)
+		idx := int(b % n)
 		w.slots[idx] = append(w.slots[idx], wheelItem[K]{key: item.key, version: item.version})
 	}
 
 	clear(w.overflow[cut:])
 	w.overflow = w.overflow[:cut]
 	w.shrinkOverflowIfEmpty()
+	return true
+}
+
+func (w *timeWheel[K]) compactNear(isLive func(key K, version uint64) bool) {
+	n := 0
+	for _, item := range w.near {
+		if isLive(item.key, item.version) {
+			w.near[n] = item
+			n++
+		}
+	}
+	clear(w.near[n:])
+	w.near = w.near[:n]
+	w.shrinkNearIfEmpty()
 }
 
 // compactOverflow drops zombie entries (overwritten or deleted keys) from the
@@ -196,6 +311,12 @@ func (w *timeWheel[K]) compactOverflow(isLive func(key K, version uint64) bool) 
 	clear(w.overflow[n:])
 	w.overflow = w.overflow[:n]
 	w.shrinkOverflowIfEmpty()
+}
+
+func (w *timeWheel[K]) shrinkNearIfEmpty() {
+	if len(w.near) == 0 && cap(w.near) > slotShrinkCapThreshold {
+		w.near = nil
+	}
 }
 
 func (w *timeWheel[K]) shrinkOverflowIfEmpty() {
@@ -215,12 +336,40 @@ func (w *timeWheel[K]) reset(now int64) {
 			}
 		}
 	}
+	if len(w.near) > 0 {
+		clear(w.near)
+		w.near = w.near[:0]
+	}
+	w.shrinkNearIfEmpty()
+	w.nearSorted = true
+
 	if len(w.overflow) > 0 {
 		clear(w.overflow)
 		w.overflow = w.overflow[:0]
 	}
 	w.shrinkOverflowIfEmpty()
-	w.sorted = true
+	w.overflowSorted = true
 	w.startMs = now
 	w.currentTick = 0
+	w.lastOverflowSortTick = 0
+}
+
+func compareExpireDesc[K comparable](a, b expireItem[K]) int {
+	// Descending by expireAt so the earliest expirations sit at the tail.
+	return cmp.Compare(b.expireAt, a.expireAt)
+}
+
+// findExpireCut binary-searches a descending-sorted slice for the first index
+// where expireAt <= limit.
+func findExpireCut[K comparable](items []expireItem[K], limit int64) int {
+	lo, hi := 0, len(items)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if items[mid].expireAt > limit {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return lo
 }
