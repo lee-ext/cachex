@@ -19,6 +19,7 @@ type Cache[K comparable, V any] struct {
 	epoch         time.Time
 	defaultTTL    time.Duration
 	hasDefaultTTL bool
+	hasEvictHook  bool
 
 	closed    atomic.Bool
 	closeOnce sync.Once
@@ -34,6 +35,7 @@ func New[K comparable, V any](options ...Option) *Cache[K, V] {
 	if cfg.maxEntries > 0 {
 		maxPerShard = max(1, (cfg.maxEntries+cfg.shards-1)/cfg.shards)
 	}
+	evictHook := hasEvictHook[V]()
 
 	c := &Cache[K, V]{
 		seed:          maphash.MakeSeed(),
@@ -42,10 +44,11 @@ func New[K comparable, V any](options ...Option) *Cache[K, V] {
 		epoch:         epoch,
 		defaultTTL:    cfg.defaultTTL,
 		hasDefaultTTL: cfg.hasDefaultTTL,
+		hasEvictHook:  evictHook,
 		stopCh:        make(chan struct{}),
 	}
 	for i := range c.shards {
-		c.shards[i].init(epoch, cfg, maxPerShard)
+		c.shards[i].init(epoch, cfg, maxPerShard, evictHook)
 	}
 
 	c.wg.Go(func() {
@@ -58,6 +61,7 @@ func (c *Cache[K, V]) runExpiration(tickInterval time.Duration) {
 	ticker := time.NewTicker(tickInterval)
 	defer ticker.Stop()
 
+	var evictBuf []evictedEntry[V]
 	for {
 		select {
 		case <-c.stopCh:
@@ -65,7 +69,7 @@ func (c *Cache[K, V]) runExpiration(tickInterval time.Duration) {
 		case <-ticker.C:
 			now := nowMono(c.epoch)
 			for i := range c.shards {
-				c.shards[i].onTick(now)
+				evictBuf = c.shards[i].onTick(now, evictBuf)
 			}
 		}
 	}
@@ -163,6 +167,18 @@ func (c *Cache[K, V]) Has(key K) bool {
 	return ok
 }
 
+// Take atomically removes and returns the live value for key without invoking
+// Evictable.OnEvict, transferring ownership back to the caller.
+// If key is absent or already expired, it returns (zero, false) and notifies
+// OnEvict(EvictExpired) if a lazily expired Evictable entry was removed.
+func (c *Cache[K, V]) Take(key K) (V, bool) {
+	var zero V
+	if c.closed.Load() {
+		return zero, false
+	}
+	return c.shardFor(key).take(key)
+}
+
 // Delete removes key from the cache.
 func (c *Cache[K, V]) Delete(key K) {
 	if c.closed.Load() {
@@ -177,7 +193,7 @@ func (c *Cache[K, V]) Clear() {
 		return
 	}
 	for i := range c.shards {
-		c.shards[i].clear()
+		c.shards[i].clear(EvictDeleted)
 	}
 }
 
@@ -211,12 +227,17 @@ func (c *Cache[K, V]) All() iter.Seq2[K, V] {
 	}
 }
 
-// Close stops the background expiration goroutine and waits for it to exit.
+// Close stops the background expiration goroutine, clears all shards, and waits
+// for cleanup to complete. If V implements Evictable, remaining entries are
+// drained and notified with EvictClosed (or EvictExpired if already past their TTL).
 // Calling Close more than once is safe and idempotent.
 func (c *Cache[K, V]) Close() {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		close(c.stopCh)
 		c.wg.Wait()
+		for i := range c.shards {
+			c.shards[i].close()
+		}
 	})
 }

@@ -12,6 +12,7 @@
   - Versioned entries (`version uint64`) eliminate O(N) removal scans on overwrite/delete, with automatic zombie compaction and lazy expiration on `Get`.
 - **Monotonic Clock**: Expiration timestamps are stored as `int64` nanosecond offsets from an epoch (`time.Since(epoch)`), avoiding `time.Time` pointer/GC overhead and NTP clock jumps.
 - **Optional Bounded Capacity**: `WithMaxEntries(n)` uses Redis-style 5-key random sampling eviction (expired first, then earliest-expiring, then oldest) with zero extra memory overhead.
+- **Resource Cleanup (`Evictable`)**: If `V` implements `OnEvict(reason EvictReason)`, it is invoked outside shard locks (exactly once per entry) on expiration, capacity eviction, deletion, replacement, or `Close()`. Plain value types incur zero overhead.
 
 ## Quick Start
 
