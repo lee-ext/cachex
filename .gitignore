@@ -1,0 +1,15 @@
+# Local editor settings
+/.idea/
+/.vscode/
+
+# macOS metadata
+.DS_Store
+
+# Local Go workspace and generated output
+/go.work
+/go.work.sum
+*.test
+*.prof
+/coverage.out
+/coverage.html
+/dist/

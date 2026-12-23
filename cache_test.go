@@ -1,0 +1,674 @@
+package cachex
+
+import (
+	"fmt"
+	"maps"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+func TestBasicSetGetDeleteClear(t *testing.T) {
+	c := New[string, int](WithShards(4), WithDefaultTTL(NoTTL))
+	defer c.Close()
+
+	if _, ok := c.Get("missing"); ok {
+		t.Fatal("expected missing key to return ok=false")
+	}
+
+	c.Set("a", 1)
+	c.SetWithTTL("b", 2, time.Minute)
+
+	if v, ok := c.Get("a"); !ok || v != 1 {
+		t.Fatalf("Get(a) = (%d, %v), want (1, true)", v, ok)
+	}
+	if v, ok := c.Get("b"); !ok || v != 2 {
+		t.Fatalf("Get(b) = (%d, %v), want (2, true)", v, ok)
+	}
+	if !c.Has("a") || c.Has("missing") {
+		t.Fatal("unexpected Has result")
+	}
+	if got := c.Len(); got != 2 {
+		t.Fatalf("Len() = %d, want 2", got)
+	}
+
+	c.Delete("a")
+	if _, ok := c.Get("a"); ok {
+		t.Fatal("expected deleted key to be absent")
+	}
+	if got := c.Len(); got != 1 {
+		t.Fatalf("Len() = %d, want 1", got)
+	}
+
+	c.Clear()
+	if got := c.Len(); got != 0 {
+		t.Fatalf("Len() after Clear = %d, want 0", got)
+	}
+}
+
+func TestDefaultTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New[string, string](
+			WithShards(1),
+			WithDefaultTTL(5*time.Second),
+			WithTickInterval(time.Second),
+			WithWheelSize(60),
+		)
+		defer c.Close()
+
+		c.Set("default", "v1")
+		c.SetWithTTL("perm", "v2", NoTTL)
+		if !c.SetNX("nx", "v3") {
+			t.Fatal("expected SetNX to succeed")
+		}
+
+		// Touch renews "default" after 3s with another 5s default TTL.
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if !c.Touch("default") {
+			t.Fatal("expected Touch to succeed")
+		}
+
+		// At t=6s: "nx" expired (5s), "default" still alive (renewed at 3s -> 8s), "perm" alive.
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if _, ok := c.Get("nx"); ok {
+			t.Fatal("expected nx to expire after default TTL")
+		}
+		if v, ok := c.Get("default"); !ok || v != "v1" {
+			t.Fatalf("expected default to remain alive after Touch, got (%q, %v)", v, ok)
+		}
+		if v, ttl, ok := c.GetWithTTL("perm"); !ok || v != "v2" || ttl != NoTTL {
+			t.Fatalf("GetWithTTL(perm) = (%q, %v, %v), want (v2, NoTTL, true)", v, ttl, ok)
+		}
+
+		// At t=9s: "default" expired, "perm" still alive.
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if _, ok := c.Get("default"); ok {
+			t.Fatal("expected default to expire after renewed TTL")
+		}
+		if !c.Has("perm") {
+			t.Fatal("expected perm to never expire")
+		}
+	})
+}
+
+func TestPanicWithoutDefaultTTL(t *testing.T) {
+	assertPanics := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatalf("%s: expected panic, got nil", name)
+			}
+		}()
+		fn()
+	}
+
+	c := New[string, int](WithShards(4))
+	defer c.Close()
+
+	assertPanics("Set", func() { c.Set("k", 1) })
+	assertPanics("SetNX", func() { c.SetNX("k", 1) })
+	assertPanics("Touch", func() { c.Touch("k") })
+	assertPanics("WithDefaultTTL(0)", func() { New[string, int](WithDefaultTTL(0)) })
+	assertPanics("WithDefaultTTL(-5s)", func() { New[string, int](WithDefaultTTL(-5 * time.Second)) })
+
+	// *WithTTL methods must still work without WithDefaultTTL.
+	c.SetWithTTL("k", 1, time.Minute)
+	if v, ok := c.Get("k"); !ok || v != 1 {
+		t.Fatalf("Get(k) = (%d, %v), want (1, true)", v, ok)
+	}
+}
+
+func TestComparableStructKey(t *testing.T) {
+	type compositeKey struct {
+		tenant string
+		id     int64
+	}
+	c := New[compositeKey, string](WithShards(8), WithDefaultTTL(NoTTL))
+	defer c.Close()
+
+	k := compositeKey{tenant: "acme", id: 42}
+	c.Set(k, "hello")
+	if v, ok := c.Get(k); !ok || v != "hello" {
+		t.Fatalf("Get(%+v) = (%q, %v), want (%q, true)", k, v, ok, "hello")
+	}
+}
+
+func TestLazyExpiration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New[string, string](
+			WithShards(1),
+			WithTickInterval(10*time.Second),
+			WithWheelSize(16),
+		)
+		defer c.Close()
+
+		c.SetWithTTL("k", "v", 500*time.Millisecond)
+		if v, ok := c.Get("k"); !ok || v != "v" {
+			t.Fatalf("expected live key before TTL, got (%q, %v)", v, ok)
+		}
+
+		// Advance past TTL, well before the 10s wheel tick fires.
+		time.Sleep(600 * time.Millisecond)
+		synctest.Wait()
+
+		if _, ok := c.Get("k"); ok {
+			t.Fatal("expected expired key to be rejected lazily on Get")
+		}
+	})
+}
+
+func TestTimeWheelProactiveExpiration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New[string, int](
+			WithShards(1),
+			WithTickInterval(time.Second),
+			WithWheelSize(10),
+		)
+		defer c.Close()
+
+		c.SetWithTTL("short", 100, 3*time.Second)
+		if v, ok := c.Get("short"); !ok || v != 100 {
+			t.Fatalf("Get(short) = (%d, %v), want (100, true)", v, ok)
+		}
+
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+
+		// Verify the time wheel tick actually deleted the entry from the shard map.
+		if got := c.Len(); got != 0 {
+			t.Fatalf("Len() = %d, want 0 after wheel tick", got)
+		}
+		if _, ok := c.Get("short"); ok {
+			t.Fatal("expected key to be expired")
+		}
+	})
+}
+
+func TestOverflowLazySortAndPromotion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 1-minute wheel window (60 slots x 1s).
+		c := New[string, string](
+			WithShards(1),
+			WithTickInterval(time.Second),
+			WithWheelSize(60),
+		)
+		defer c.Close()
+
+		// Insert long-TTL keys in unsorted order so they land in overflow.
+		c.SetWithTTL("week", "7d", 7*24*time.Hour)
+		c.SetWithTTL("two_hours", "2h", 2*time.Hour)
+		c.SetWithTTL("ninety_sec", "90s", 90*time.Second)
+		c.SetWithTTL("three_min", "3m", 3*time.Minute)
+
+		if got := c.Len(); got != 4 {
+			t.Fatalf("Len() = %d, want 4", got)
+		}
+
+		// Advance 95 seconds: "ninety_sec" should be promoted at 60s and expired at 90s.
+		time.Sleep(95 * time.Second)
+		synctest.Wait()
+
+		if _, ok := c.Get("ninety_sec"); ok {
+			t.Fatal("expected ninety_sec to expire")
+		}
+		if v, ok := c.Get("three_min"); !ok || v != "3m" {
+			t.Fatalf("expected three_min to be alive, got (%q, %v)", v, ok)
+		}
+
+		// Advance past 2 hours (already at 95s, sleep 2h).
+		time.Sleep(2 * time.Hour)
+		synctest.Wait()
+
+		if _, ok := c.Get("three_min"); ok {
+			t.Fatal("expected three_min to expire")
+		}
+		if _, ok := c.Get("two_hours"); ok {
+			t.Fatal("expected two_hours to expire")
+		}
+		if v, ok := c.Get("week"); !ok || v != "7d" {
+			t.Fatalf("expected week to still be alive, got (%q, %v)", v, ok)
+		}
+
+		// Advance past 7 days total.
+		time.Sleep(7 * 24 * time.Hour)
+		synctest.Wait()
+
+		if got := c.Len(); got != 0 {
+			t.Fatalf("Len() after 7d = %d, want 0", got)
+		}
+	})
+}
+
+func TestOverwriteZombieDoesNotDeleteNewValue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New[string, string](
+			WithShards(1),
+			WithTickInterval(time.Second),
+			WithWheelSize(16),
+		)
+		defer c.Close()
+
+		c.SetWithTTL("k", "v1", 2*time.Second)
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		// Overwrite with a longer TTL before v1 expires.
+		c.SetWithTTL("k", "v2", 10*time.Second)
+
+		// Advance past v1's original expiration (2s).
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+
+		if v, ok := c.Get("k"); !ok || v != "v2" {
+			t.Fatalf("Get(k) = (%q, %v), want (v2, true)", v, ok)
+		}
+
+		// Advance past v2's expiration.
+		time.Sleep(9 * time.Second)
+		synctest.Wait()
+
+		if _, ok := c.Get("k"); ok {
+			t.Fatal("expected v2 to expire")
+		}
+	})
+}
+
+func TestOverflowZombieCompaction(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New[string, int](
+			WithShards(1),
+			WithTickInterval(time.Second),
+			WithWheelSize(10),
+		)
+		defer c.Close()
+
+		// Repeatedly overwrite the same key with a long TTL (goes to overflow).
+		for i := range 200 {
+			c.SetWithTTL("hot", i, time.Hour)
+		}
+		if v, ok := c.Get("hot"); !ok || v != 199 {
+			t.Fatalf("Get(hot) = (%d, %v), want (199, true)", v, ok)
+		}
+		if got := c.Len(); got != 1 {
+			t.Fatalf("Len() = %d, want 1", got)
+		}
+		// Advance past 1h and ensure clean expiration.
+		time.Sleep(time.Hour + 2*time.Second)
+		synctest.Wait()
+		if got := c.Len(); got != 0 {
+			t.Fatalf("Len() = %d, want 0", got)
+		}
+	})
+}
+
+func TestGetWithTTL(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New[string, string](WithShards(1), WithTickInterval(time.Second), WithDefaultTTL(NoTTL))
+		defer c.Close()
+
+		c.Set("perm", "forever")
+		c.SetWithTTL("temp", "ephemeral", 10*time.Second)
+
+		v, ttl, ok := c.GetWithTTL("perm")
+		if !ok || v != "forever" || ttl != NoTTL {
+			t.Fatalf("GetWithTTL(perm) = (%q, %v, %v), want (forever, NoTTL, true)", v, ttl, ok)
+		}
+
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+
+		v, ttl, ok = c.GetWithTTL("temp")
+		if !ok || v != "ephemeral" {
+			t.Fatalf("GetWithTTL(temp) = (%q, %v, %v), want ok=true", v, ttl, ok)
+		}
+		if ttl < 6*time.Second || ttl > 8*time.Second {
+			t.Fatalf("unexpected remaining TTL: %v (want ~7s)", ttl)
+		}
+	})
+}
+
+func TestMaxEntriesEviction(t *testing.T) {
+	c := New[int, int](
+		WithShards(1),
+		WithMaxEntries(10),
+		WithDefaultTTL(time.Minute),
+	)
+	defer c.Close()
+
+	for i := range 50 {
+		c.Set(i, i*10)
+	}
+	if got := c.Len(); got > 10 {
+		t.Fatalf("Len() = %d, want <= 10", got)
+	}
+}
+
+func TestAllIterator(t *testing.T) {
+	c := New[string, int](WithShards(4), WithDefaultTTL(time.Minute))
+	defer c.Close()
+
+	want := map[string]int{
+		"a": 1,
+		"b": 2,
+		"c": 3,
+		"d": 4,
+	}
+	for k, v := range want {
+		c.Set(k, v)
+	}
+
+	got := maps.Collect(c.All())
+	if !maps.Equal(got, want) {
+		t.Fatalf("All() = %v, want %v", got, want)
+	}
+
+	// Early break must not deadlock or leak.
+	count := 0
+	for range c.All() {
+		count++
+		if count == 2 {
+			break
+		}
+	}
+	if count != 2 {
+		t.Fatalf("early break count = %d, want 2", count)
+	}
+}
+
+func TestCloseIdempotentAndSafe(t *testing.T) {
+	c := New[string, int](
+		WithShards(8),
+		WithTickInterval(10*time.Millisecond),
+		WithDefaultTTL(time.Second),
+	)
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for i := range 200 {
+				k := fmt.Sprintf("k-%d-%d", g, i)
+				c.Set(k, i)
+				c.Get(k)
+				if i%10 == 0 {
+					c.Delete(k)
+				}
+			}
+		})
+	}
+
+	time.Sleep(2 * time.Millisecond)
+	c.Close()
+	c.Close() // idempotent
+
+	wg.Wait()
+
+	// Post-close operations must be safe no-ops.
+	c.Set("after", 1)
+	if _, ok := c.Get("after"); ok {
+		t.Fatal("expected Get after Close to return false")
+	}
+	if got := c.Len(); got != 0 {
+		t.Fatalf("Len() after Close = %d, want 0", got)
+	}
+}
+
+func TestConcurrentReadWrite(t *testing.T) {
+	c := New[int, int](WithShards(16), WithDefaultTTL(time.Minute))
+	defer c.Close()
+
+	var wg sync.WaitGroup
+	for g := range 16 {
+		wg.Go(func() {
+			for i := range 500 {
+				key := g*1000 + i
+				c.Set(key, i)
+				v, ok := c.Get(key)
+				if !ok || v != i {
+					t.Errorf("Read-your-own-write failed for key %d: got (%d, %v)", key, v, ok)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestSameTickOverwriteReusesWheelSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New[string, int](
+			WithShards(1),
+			WithTickInterval(time.Second),
+			WithWheelSize(60),
+			WithDefaultTTL(10*time.Second),
+		)
+		defer c.Close()
+
+		for i := range 1000 {
+			c.Set("hot", i)
+		}
+
+		// All 1000 overwrites in the same tick should reuse a single wheel slot entry.
+		s := &c.shards[0]
+		s.mu.RLock()
+		totalWheelItems := 0
+		for _, slot := range s.wheel.slots {
+			totalWheelItems += len(slot)
+		}
+		s.mu.RUnlock()
+
+		if totalWheelItems != 1 {
+			t.Fatalf("totalWheelItems = %d, want 1", totalWheelItems)
+		}
+		if v, ok := c.Get("hot"); !ok || v != 999 {
+			t.Fatalf("Get(hot) = (%d, %v), want (999, true)", v, ok)
+		}
+
+		time.Sleep(11 * time.Second)
+		synctest.Wait()
+		if _, ok := c.Get("hot"); ok {
+			t.Fatal("expected hot key to expire after TTL")
+		}
+	})
+}
+
+func TestSetNX(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New[string, string](
+			WithShards(1),
+			WithTickInterval(10*time.Second),
+			WithWheelSize(16),
+		)
+		defer c.Close()
+
+		if !c.SetNXWithTTL("msg:1", "first", time.Second) {
+			t.Fatal("expected first SetNXWithTTL to succeed")
+		}
+		if c.SetNXWithTTL("msg:1", "second", time.Second) {
+			t.Fatal("expected duplicate SetNXWithTTL to fail while live")
+		}
+		if v, ok := c.Get("msg:1"); !ok || v != "first" {
+			t.Fatalf("Get(msg:1) = (%q, %v), want (first, true)", v, ok)
+		}
+
+		// After lazy expiration (before wheel tick), SetNXWithTTL must succeed again.
+		time.Sleep(1500 * time.Millisecond)
+		synctest.Wait()
+
+		if !c.SetNXWithTTL("msg:1", "second", 5*time.Second) {
+			t.Fatal("expected SetNXWithTTL to succeed after expiration")
+		}
+		if v, ok := c.Get("msg:1"); !ok || v != "second" {
+			t.Fatalf("Get(msg:1) = (%q, %v), want (second, true)", v, ok)
+		}
+	})
+}
+
+func TestTouch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New[string, string](
+			WithShards(1),
+			WithTickInterval(time.Second),
+			WithWheelSize(60),
+		)
+		defer c.Close()
+
+		if c.TouchWithTTL("missing", time.Minute) {
+			t.Fatal("expected TouchWithTTL on missing key to return false")
+		}
+
+		c.SetWithTTL("sess:1", "online", 3*time.Second)
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+
+		// Renew TTL to 10s before original 3s expiration.
+		if !c.TouchWithTTL("sess:1", 10*time.Second) {
+			t.Fatal("expected TouchWithTTL on live key to succeed")
+		}
+
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if v, ok := c.Get("sess:1"); !ok || v != "online" {
+			t.Fatalf("expected renewed key to stay alive, got (%q, %v)", v, ok)
+		}
+
+		// TouchWithTTL with NoTTL removes expiration.
+		if !c.TouchWithTTL("sess:1", NoTTL) {
+			t.Fatal("expected TouchWithTTL(NoTTL) to succeed")
+		}
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		if v, ttl, ok := c.GetWithTTL("sess:1"); !ok || v != "online" || ttl != NoTTL {
+			t.Fatalf("GetWithTTL(sess:1) = (%q, %v, %v), want (online, NoTTL, true)", v, ttl, ok)
+		}
+
+		// TouchWithTTL with 0 expires (deletes) the key immediately.
+		if !c.TouchWithTTL("sess:1", 0) {
+			t.Fatal("expected TouchWithTTL(0) on live key to return true")
+		}
+		if _, ok := c.Get("sess:1"); ok {
+			t.Fatal("expected key to be deleted after TouchWithTTL(0)")
+		}
+	})
+}
+
+func TestZeroAndNegativeTTLImmediateExpire(t *testing.T) {
+	c := New[string, string](WithShards(4))
+	defer c.Close()
+
+	// 0 and negative TTLs other than NoTTL (-1) must not store entries.
+	c.SetWithTTL("zero", "v", 0)
+	c.SetWithTTL("past", "v", -5*time.Second)
+	if c.Has("zero") || c.Has("past") {
+		t.Fatal("expected 0 and -5s TTL entries to not be stored")
+	}
+
+	// Overwriting an existing key with ttl=0 deletes it immediately.
+	c.SetWithTTL("live", "v1", time.Minute)
+	c.SetWithTTL("live", "v2", 0)
+	if c.Has("live") {
+		t.Fatal("expected SetWithTTL(0) to delete existing key")
+	}
+
+	// SetNXWithTTL with ttl=0 must not store and must not delete existing live key.
+	if c.SetNXWithTTL("nx-zero", "v", 0) {
+		t.Fatal("expected SetNXWithTTL(0) to return false")
+	}
+	c.SetWithTTL("nx-live", "v1", time.Minute)
+	if c.SetNXWithTTL("nx-live", "v2", 0) {
+		t.Fatal("expected SetNXWithTTL(0) on live key to return false")
+	}
+	if v, ok := c.Get("nx-live"); !ok || v != "v1" {
+		t.Fatalf("expected nx-live to remain intact, got (%q, %v)", v, ok)
+	}
+}
+
+func TestOverflowShrinkOnEmpty(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New[int, int](
+			WithShards(1),
+			WithTickInterval(time.Second),
+			WithWheelSize(10),
+			WithDefaultTTL(time.Minute),
+		)
+		defer c.Close()
+
+		for i := range 5000 {
+			c.Set(i, i)
+		}
+
+		time.Sleep(70 * time.Second)
+		synctest.Wait()
+
+		s := &c.shards[0]
+		s.mu.RLock()
+		overflowLen := len(s.wheel.overflow)
+		overflowCap := cap(s.wheel.overflow)
+		s.mu.RUnlock()
+
+		if overflowLen != 0 || overflowCap != 0 {
+			t.Fatalf("overflow len=%d cap=%d, want 0 and 0 after shrink", overflowLen, overflowCap)
+		}
+	})
+}
+
+func BenchmarkCacheSet(b *testing.B) {
+	c := New[int, int](WithShards(32), WithDefaultTTL(time.Minute))
+	defer c.Close()
+
+	b.ResetTimer()
+	for i := range b.N {
+		c.Set(i&4095, i)
+	}
+}
+
+func BenchmarkCacheGet(b *testing.B) {
+	c := New[int, int](WithShards(32), WithDefaultTTL(time.Minute))
+	defer c.Close()
+
+	for i := range 4096 {
+		c.Set(i, i)
+	}
+	_, _ = c.Get(0)
+
+	b.ResetTimer()
+	for i := range b.N {
+		_, _ = c.Get(i & 4095)
+	}
+}
+
+func BenchmarkCacheParallelGet(b *testing.B) {
+	c := New[int, int](WithShards(32), WithDefaultTTL(time.Minute))
+	defer c.Close()
+
+	for i := range 4096 {
+		c.Set(i, i)
+	}
+	_ = c.Len()
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			_, _ = c.Get(i & 4095)
+			i++
+		}
+	})
+}
+
+func BenchmarkCacheParallelHotKeyGet(b *testing.B) {
+	c := New[string, int](WithShards(32), WithDefaultTTL(time.Minute))
+	defer c.Close()
+
+	c.Set("group:10086:members", 10000)
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			_, _ = c.Get("group:10086:members")
+		}
+	})
+}

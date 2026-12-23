@@ -1,0 +1,222 @@
+package cachex
+
+import (
+	"hash/maphash"
+	"iter"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Cache is a concurrent, sharded in-memory TTL cache backed by per-shard
+// sync.RWMutex, a single-layer time wheel, and an overflow lazily-sorted slice.
+//
+// Always call Close when done to stop the background expiration goroutine.
+type Cache[K comparable, V any] struct {
+	seed          maphash.Seed
+	shards        []shard[K, V]
+	mask          uint64
+	epoch         time.Time
+	defaultTTL    time.Duration
+	hasDefaultTTL bool
+
+	closed    atomic.Bool
+	closeOnce sync.Once
+	stopCh    chan struct{}
+	wg        sync.WaitGroup
+}
+
+// New creates and starts a new Cache with the given options.
+func New[K comparable, V any](options ...Option) *Cache[K, V] {
+	cfg := buildConfig(options)
+	epoch := time.Now()
+	maxPerShard := 0
+	if cfg.maxEntries > 0 {
+		maxPerShard = max(1, (cfg.maxEntries+cfg.shards-1)/cfg.shards)
+	}
+
+	c := &Cache[K, V]{
+		seed:          maphash.MakeSeed(),
+		shards:        make([]shard[K, V], cfg.shards),
+		mask:          uint64(cfg.shards - 1),
+		epoch:         epoch,
+		defaultTTL:    cfg.defaultTTL,
+		hasDefaultTTL: cfg.hasDefaultTTL,
+		stopCh:        make(chan struct{}),
+	}
+	for i := range c.shards {
+		c.shards[i].init(epoch, cfg, maxPerShard)
+	}
+
+	c.wg.Go(func() {
+		c.runExpiration(cfg.tickInterval)
+	})
+	return c
+}
+
+func (c *Cache[K, V]) runExpiration(tickInterval time.Duration) {
+	ticker := time.NewTicker(tickInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case <-ticker.C:
+			now := nowMono(c.epoch)
+			for i := range c.shards {
+				c.shards[i].onTick(now)
+			}
+		}
+	}
+}
+
+func (c *Cache[K, V]) shardFor(key K) *shard[K, V] {
+	h := maphash.Comparable(c.seed, key)
+	return &c.shards[h&c.mask]
+}
+
+func (c *Cache[K, V]) requireDefaultTTL() {
+	if !c.hasDefaultTTL {
+		panic("cachex: default TTL not configured; use WithDefaultTTL or *WithTTL")
+	}
+}
+
+// Set stores key with value using the cache's default TTL.
+// It panics if WithDefaultTTL was not configured.
+func (c *Cache[K, V]) Set(key K, value V) {
+	c.requireDefaultTTL()
+	c.SetWithTTL(key, value, c.defaultTTL)
+}
+
+// SetWithTTL stores key with value and an explicit ttl.
+// Pass NoTTL (-1) for entries that never expire.
+// Passing 0 or any other non-positive ttl treats the entry as immediately
+// expired: it is not stored and any existing entry for key is deleted.
+func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
+	if c.closed.Load() {
+		return
+	}
+	c.shardFor(key).set(key, value, ttl)
+}
+
+// SetNX stores key with value using the cache's default TTL only if key is not
+// currently present (or has already expired). It reports whether the value was stored.
+// It panics if WithDefaultTTL was not configured.
+func (c *Cache[K, V]) SetNX(key K, value V) bool {
+	c.requireDefaultTTL()
+	return c.SetNXWithTTL(key, value, c.defaultTTL)
+}
+
+// SetNXWithTTL stores key with value and an explicit ttl only if key is not
+// currently present (or has already expired). It reports whether the value was stored.
+// Pass NoTTL (-1) for entries that never expire.
+// Passing 0 or any other non-positive ttl treats the entry as immediately
+// expired and does not store it (returns false).
+func (c *Cache[K, V]) SetNXWithTTL(key K, value V, ttl time.Duration) bool {
+	if c.closed.Load() {
+		return false
+	}
+	return c.shardFor(key).setNX(key, value, ttl)
+}
+
+// Touch renews the expiration of an existing live key using the cache's default TTL
+// without replacing its value. It reports whether the key existed.
+// It panics if WithDefaultTTL was not configured.
+func (c *Cache[K, V]) Touch(key K) bool {
+	c.requireDefaultTTL()
+	return c.TouchWithTTL(key, c.defaultTTL)
+}
+
+// TouchWithTTL updates the TTL of an existing live key without replacing its value.
+// Pass NoTTL (-1) to remove expiration.
+// Passing 0 or any other non-positive ttl expires (deletes) the key immediately.
+// It reports whether the key existed.
+func (c *Cache[K, V]) TouchWithTTL(key K, ttl time.Duration) bool {
+	if c.closed.Load() {
+		return false
+	}
+	return c.shardFor(key).touch(key, ttl)
+}
+
+// Get retrieves the value for key. It returns (zero, false) if the key is
+// absent, expired, or the cache has been closed.
+func (c *Cache[K, V]) Get(key K) (V, bool) {
+	value, _, ok := c.GetWithTTL(key)
+	return value, ok
+}
+
+// GetWithTTL retrieves the value and remaining TTL for key.
+// For entries that never expire, the returned duration is NoTTL (-1) and ok is true.
+// For absent or expired entries, it returns (zero, 0, false).
+func (c *Cache[K, V]) GetWithTTL(key K) (V, time.Duration, bool) {
+	var zero V
+	if c.closed.Load() {
+		return zero, 0, false
+	}
+	return c.shardFor(key).get(key)
+}
+
+// Has reports whether key is currently present and not expired.
+func (c *Cache[K, V]) Has(key K) bool {
+	_, ok := c.Get(key)
+	return ok
+}
+
+// Delete removes key from the cache.
+func (c *Cache[K, V]) Delete(key K) {
+	if c.closed.Load() {
+		return
+	}
+	c.shardFor(key).delete(key)
+}
+
+// Clear removes all entries and resets expiration state across all shards.
+func (c *Cache[K, V]) Clear() {
+	if c.closed.Load() {
+		return
+	}
+	for i := range c.shards {
+		c.shards[i].clear()
+	}
+}
+
+// Len returns the approximate number of entries across all shards in O(shards)
+// time. Expired entries are removed proactively by the time wheel and lazily on read.
+func (c *Cache[K, V]) Len() int {
+	if c.closed.Load() {
+		return 0
+	}
+	total := 0
+	for i := range c.shards {
+		total += c.shards[i].len()
+	}
+	return total
+}
+
+// All returns an iterator over all live key-value pairs across all shards.
+// Each shard is snapshotted under a read lock so user iteration never holds locks.
+func (c *Cache[K, V]) All() iter.Seq2[K, V] {
+	return func(yield func(K, V) bool) {
+		if c.closed.Load() {
+			return
+		}
+		for i := range c.shards {
+			for _, item := range c.shards[i].snapshot() {
+				if !yield(item.key, item.value) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// Close stops the background expiration goroutine and waits for it to exit.
+// Calling Close more than once is safe and idempotent.
+func (c *Cache[K, V]) Close() {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		close(c.stopCh)
+		c.wg.Wait()
+	})
+}
