@@ -2,6 +2,7 @@ package cachex
 
 import (
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -9,9 +10,12 @@ import (
 
 const (
 	evictSampleSize = 5
-	// inWheelFlag is stored in the top bit of entry.version when the entry's
-	// expiration is scheduled directly in a time-wheel slot (not in near or overflow).
-	inWheelFlag uint64 = 1 << 63
+	// Top two bits of entry.version record whether the entry is currently
+	// scheduled directly in a 1s wheel slot or a 5ms sub-wheel slot, allowing
+	// same-bucket overwrites to reuse the version with zero zombie buildup.
+	inWheelFlag      uint64 = 1 << 63
+	inSubWheelFlag   uint64 = 1 << 62
+	versionFlagsMask uint64 = inWheelFlag | inSubWheelFlag
 )
 
 type entry[V any] struct {
@@ -34,7 +38,7 @@ type shard[K comparable, V any] struct {
 	items       map[K]entry[V]
 	wheel       timeWheel[K]
 	version     uint64
-	nextEarlyMs atomic.Int64 // earliest live expireAt in wheel.near; 0 if none
+	nextEarlyMs atomic.Int64 // earliest 5ms sub-slot fire timestamp; 0 if none
 	_           [64]byte     // prevent false sharing between adjacent shards
 }
 
@@ -73,8 +77,8 @@ func addTTL(now int64, ttl time.Duration) int64 {
 	return now + d
 }
 
-// set stores (key, value, ttl) and returns an early expireAt (> 0) if the entry
-// was placed in the sub-tick near slice and may require an early timer wakeup.
+// set stores (key, value, ttl) and returns an early fire timestamp (> 0) if the
+// entry was placed in the 5ms sub-wheel and may require an early timer wakeup.
 func (s *shard[K, V]) set(key K, value V, ttl time.Duration) int64 {
 	if isExpiredTTL(ttl) {
 		s.delete(key)
@@ -172,7 +176,7 @@ func (s *shard[K, V]) touch(key K, ttl time.Duration) (ok bool, earlyMs int64) {
 	}
 	if isExpiredTTL(ttl) {
 		delete(s.items, key)
-		s.maybeCompactSlicesLocked()
+		s.maybeCompactOverflowLocked()
 		s.mu.Unlock()
 		if s.onEvict != nil {
 			s.onEvict(existing.value, EvictDeleted)
@@ -186,39 +190,66 @@ func (s *shard[K, V]) touch(key K, ttl time.Duration) (ok bool, earlyMs int64) {
 
 func (s *shard[K, V]) putLocked(key K, value V, ttl time.Duration, now int64, existing entry[V], exists bool) int64 {
 	expireAt := addTTL(now, ttl)
-	if exists && expireAt > 0 && existing.expireAt > 0 && (existing.version&inWheelFlag) != 0 {
-		oldBucket, oldTier := s.wheel.classify(existing.expireAt)
-		newBucket, newTier := s.wheel.classify(expireAt)
-		if oldTier == tierWheel && newTier == tierWheel && oldBucket == newBucket && oldBucket > s.wheel.currentTick {
-			// Reuse the existing version and wheel slot entry to avoid zombie buildup
-			// during high-frequency overwrites or heartbeat touches within the same 1s bucket.
-			// When the slot drains, it reads the fresh expireAt from s.items[key].
-			s.items[key] = entry[V]{
-				value:    value,
-				expireAt: expireAt,
-				version:  existing.version,
+	if expireAt == 0 {
+		s.version++
+		s.items[key] = entry[V]{
+			value:   value,
+			version: s.version,
+		}
+		return 0
+	}
+
+	newBucket, newTier := s.wheel.classify(expireAt)
+	if exists && existing.expireAt > 0 {
+		if newTier == tierWheel && (existing.version&inWheelFlag) != 0 {
+			oldBucket, oldTier := s.wheel.classify(existing.expireAt)
+			if oldTier == tierWheel && oldBucket == newBucket && oldBucket > s.wheel.currentTick {
+				// Reuse the existing version and 1s wheel slot entry; drainSlot
+				// reads the updated expireAt directly from s.items[key].
+				s.items[key] = entry[V]{
+					value:    value,
+					expireAt: expireAt,
+					version:  existing.version,
+				}
+				return 0
 			}
-			return 0
+		} else if newTier == tierSub && (existing.version&inSubWheelFlag) != 0 {
+			_, oldTier := s.wheel.classify(existing.expireAt)
+			if oldTier == tierSub {
+				oldSub := s.wheel.subIndex(existing.expireAt)
+				newSub := s.wheel.subIndex(expireAt)
+				if oldSub == newSub && s.wheel.hasSubBit(oldSub) {
+					// Reuse the existing version and 5ms sub-wheel slot entry.
+					s.items[key] = entry[V]{
+						value:    value,
+						expireAt: expireAt,
+						version:  existing.version,
+					}
+					return 0
+				}
+			}
 		}
 	}
 
 	s.version++
 	version := s.version
-	var earlyMs int64
-	if expireAt > 0 {
-		_, tier := s.wheel.classify(expireAt)
-		if tier == tierWheel {
-			version |= inWheelFlag
-		}
-		s.wheel.add(key, version, expireAt)
-		if tier == tierNear {
-			if cur := s.nextEarlyMs.Load(); cur == 0 || expireAt < cur {
-				s.nextEarlyMs.Store(expireAt)
-			}
-			earlyMs = expireAt
-		}
-		s.maybeCompactSlicesLocked()
+	switch newTier {
+	case tierWheel:
+		version |= inWheelFlag
+	case tierSub:
+		version |= inSubWheelFlag
 	}
+
+	earlyMs := s.wheel.addClassified(key, version, expireAt, newBucket, newTier)
+	if earlyMs > 0 {
+		if cur := s.nextEarlyMs.Load(); cur == 0 || earlyMs < cur {
+			s.nextEarlyMs.Store(earlyMs)
+		}
+	}
+	if newTier == tierOverflow {
+		s.maybeCompactOverflowLocked()
+	}
+
 	s.items[key] = entry[V]{
 		value:    value,
 		expireAt: expireAt,
@@ -239,7 +270,7 @@ func (s *shard[K, V]) get(key K) (V, time.Duration, bool) {
 		now := nowMs(s.epoch)
 		if now >= e.expireAt {
 			// Lazy expiration without upgrading to a write lock;
-			// the time wheel / early tick removes the stale entry.
+			// the time wheel / sub-wheel removes the stale entry.
 			return zero, 0, false
 		}
 		return e.value, time.Duration(e.expireAt-now) * time.Millisecond, true
@@ -260,7 +291,7 @@ func (s *shard[K, V]) take(key K) (V, bool) {
 		return zero, false
 	}
 	delete(s.items, key)
-	s.maybeCompactSlicesLocked()
+	s.maybeCompactOverflowLocked()
 	s.mu.Unlock()
 
 	if existing.expireAt > 0 && nowMs(s.epoch) >= existing.expireAt {
@@ -277,7 +308,7 @@ func (s *shard[K, V]) delete(key K) {
 		s.mu.Lock()
 		if !s.closed {
 			delete(s.items, key)
-			s.maybeCompactSlicesLocked()
+			s.maybeCompactOverflowLocked()
 		}
 		s.mu.Unlock()
 		return
@@ -294,7 +325,7 @@ func (s *shard[K, V]) delete(key K) {
 		return
 	}
 	delete(s.items, key)
-	s.maybeCompactSlicesLocked()
+	s.maybeCompactOverflowLocked()
 	s.mu.Unlock()
 
 	reason := EvictDeleted
@@ -370,97 +401,111 @@ func (s *shard[K, V]) isLiveLocked(key K, version uint64) bool {
 	return ok && cur.version == version
 }
 
-// onWheelTick advances the 1s wheel, expires due near entries, refreshes
-// nextEarlyMs, and pre-sorts overflow during idle ticks when no expiration ran.
-func (s *shard[K, V]) onWheelTick(now int64, buf []evictedEntry[V]) []evictedEntry[V] {
+// onWheelTick advances the 1s wheel, drains due 5ms sub-slots, refreshes
+// nextEarlyMs, and—on idle ticks—pre-sorts overflow completely OUTSIDE s.mu.
+func (s *shard[K, V]) onWheelTick(
+	now int64,
+	buf []evictedEntry[V],
+	dispatch func([]evictedEntry[V]) []evictedEntry[V],
+) []evictedEntry[V] {
+	var sortBatch []expireItem[K]
+	var sortGen uint64
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return buf
 	}
 
-	expireItem := func(key K, version uint64) {
+	expireItemFn := func(key K, version uint64) bool {
 		cur, ok := s.items[key]
 		if !ok || cur.version != version {
-			return
+			return false
 		}
 		if cur.expireAt > 0 && now >= cur.expireAt {
 			delete(s.items, key)
 			if s.onEvict != nil {
 				buf = append(buf, evictedEntry[V]{value: cur.value, reason: EvictExpired})
 			}
+			return true
 		}
+		return false
 	}
 
-	onSlotItem := func(key K, version uint64) (int64, bool) {
+	onSlotItem := func(key K, version uint64) (int64, bool, bool) {
 		cur, ok := s.items[key]
 		if !ok || cur.version != version || cur.expireAt <= 0 {
-			return 0, false
+			return 0, false, false
 		}
 		if now >= cur.expireAt {
 			delete(s.items, key)
 			if s.onEvict != nil {
 				buf = append(buf, evictedEntry[V]{value: cur.value, reason: EvictExpired})
 			}
-			return 0, false
+			return 0, false, true
 		}
-		return cur.expireAt, true
+		return cur.expireAt, true, false
 	}
 
-	didWheelWork := s.wheel.advance(now, onSlotItem, expireItem)
-	didNearWork := s.wheel.expireNear(now, expireItem)
-	if !didWheelWork && !didNearWork {
-		s.wheel.maybePreSortOverflow()
+	didWork := s.wheel.advance(now, onSlotItem, expireItemFn)
+	if !didWork && s.wheel.shouldPreSortOverflow() {
+		sortBatch, sortGen = s.wheel.takeOverflowForSort()
 	}
-	s.nextEarlyMs.Store(s.wheel.nextNearExpire(s.isLiveLocked))
+	s.nextEarlyMs.Store(s.wheel.nextSubExpireMs())
 	s.mu.Unlock()
 
-	return s.flushEvicted(buf)
+	if len(buf) > 0 {
+		buf = dispatch(buf)
+	}
+
+	// Off-lock overflow pre-sort: zero lock contention with concurrent Get/Set.
+	if len(sortBatch) > 0 {
+		slices.SortFunc(sortBatch, compareExpireDesc[K])
+		s.mu.Lock()
+		if !s.closed {
+			s.wheel.returnSortedOverflow(sortBatch, sortGen)
+		}
+		s.mu.Unlock()
+	}
+
+	return buf
 }
 
-// onEarlyTick expires due entries in the sub-tick near slice and updates nextEarlyMs.
-func (s *shard[K, V]) onEarlyTick(now int64, buf []evictedEntry[V]) []evictedEntry[V] {
+// onEarlyTick drains due 5ms sub-slots and refreshes nextEarlyMs.
+func (s *shard[K, V]) onEarlyTick(
+	now int64,
+	buf []evictedEntry[V],
+	dispatch func([]evictedEntry[V]) []evictedEntry[V],
+) []evictedEntry[V] {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return buf
 	}
-	s.wheel.expireNear(now, func(key K, version uint64) {
+	s.wheel.expireSub(now, func(key K, version uint64) bool {
 		cur, ok := s.items[key]
 		if !ok || cur.version != version {
-			return
+			return false
 		}
 		if cur.expireAt > 0 && now >= cur.expireAt {
 			delete(s.items, key)
 			if s.onEvict != nil {
 				buf = append(buf, evictedEntry[V]{value: cur.value, reason: EvictExpired})
 			}
+			return true
 		}
+		return false
 	})
-	s.nextEarlyMs.Store(s.wheel.nextNearExpire(s.isLiveLocked))
+	s.nextEarlyMs.Store(s.wheel.nextSubExpireMs())
 	s.mu.Unlock()
 
-	return s.flushEvicted(buf)
+	if len(buf) > 0 {
+		buf = dispatch(buf)
+	}
+	return buf
 }
 
-func (s *shard[K, V]) flushEvicted(buf []evictedEntry[V]) []evictedEntry[V] {
-	if len(buf) == 0 {
-		return buf
-	}
-	for _, item := range buf {
-		s.onEvict(item.value, item.reason)
-	}
-	clear(buf)
-	if cap(buf) > slotShrinkCapThreshold {
-		return nil
-	}
-	return buf[:0]
-}
-
-func (s *shard[K, V]) maybeCompactSlicesLocked() {
-	if len(s.wheel.near) > sliceCompactMinLen && len(s.wheel.near) > 2*len(s.items) {
-		s.wheel.compactNear(s.isLiveLocked)
-	}
+func (s *shard[K, V]) maybeCompactOverflowLocked() {
 	if len(s.wheel.overflow) > sliceCompactMinLen && len(s.wheel.overflow) > 2*len(s.items) {
 		s.wheel.compactOverflow(s.isLiveLocked)
 	}
@@ -504,8 +549,8 @@ func isBetterVictim[V any](cand, cur entry[V]) bool {
 		if cand.expireAt != cur.expireAt {
 			return cand.expireAt < cur.expireAt
 		}
-		return (cand.version &^ inWheelFlag) < (cur.version &^ inWheelFlag)
+		return (cand.version &^ versionFlagsMask) < (cur.version &^ versionFlagsMask)
 	default:
-		return (cand.version &^ inWheelFlag) < (cur.version &^ inWheelFlag)
+		return (cand.version &^ versionFlagsMask) < (cur.version &^ versionFlagsMask)
 	}
 }

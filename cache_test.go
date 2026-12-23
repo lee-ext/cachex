@@ -936,6 +936,118 @@ func TestConcurrentClosePreventsOrphanEntries(t *testing.T) {
 	}
 }
 
+func TestSameSubSlotOverwriteReusesVersion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New[string, int](WithShards(1), WithWheelSize(16))
+		defer c.Close()
+
+		for i := range 1000 {
+			c.SetWithTTL("fast", i, 50*time.Millisecond)
+		}
+
+		s := &c.shards[0]
+		s.mu.RLock()
+		totalSubItems := 0
+		for i := range s.wheel.subSlots {
+			totalSubItems += len(s.wheel.subSlots[i])
+		}
+		s.mu.RUnlock()
+
+		if totalSubItems != 1 {
+			t.Fatalf("totalSubItems = %d, want 1", totalSubItems)
+		}
+		if v, ok := c.Get("fast"); !ok || v != 999 {
+			t.Fatalf("Get(fast) = (%d, %v), want (999, true)", v, ok)
+		}
+
+		time.Sleep(55 * time.Millisecond)
+		synctest.Wait()
+		if _, ok := c.Get("fast"); ok {
+			t.Fatal("expected fast key to expire within 5ms")
+		}
+	})
+}
+
+func TestOffLockOverflowSortMergeAndClear(t *testing.T) {
+	// Verify takeOverflowForSort / returnSortedOverflow merge concurrent appends
+	// and discard stale batches if reset (Clear) happened mid-sort.
+	w := newTimeWheel[string](10, fixedTickMs, 0)
+	w.addClassified("a", 1, 50_000, 50, tierOverflow)
+	w.addClassified("b", 2, 20_000, 20, tierOverflow)
+	w.addClassified("c", 3, 40_000, 40, tierOverflow)
+
+	batch, gen := w.takeOverflowForSort()
+	// Simulate concurrent Set appending while batch is sorted off-lock.
+	w.addClassified("d", 4, 30_000, 30, tierOverflow)
+	w.returnSortedOverflow(batch, gen)
+
+	if len(w.overflow) != 4 {
+		t.Fatalf("overflow len = %d, want 4 after merge", len(w.overflow))
+	}
+	if w.overflowSorted {
+		t.Fatal("expected overflowSorted=false when concurrent appends occurred during sort")
+	}
+
+	// Simulate Clear() while another sort batch is in flight.
+	batch2, gen2 := w.takeOverflowForSort()
+	w.reset(1000)
+	w.returnSortedOverflow(batch2, gen2)
+	if len(w.overflow) != 0 {
+		t.Fatalf("overflow len = %d, want 0 after stale batch discarded by reset", len(w.overflow))
+	}
+}
+
+func TestEvictWorkersBurstAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewEvict[int, EvictFunc](
+			WithShards(4),
+			WithWheelSize(16),
+			WithEvictWorkers(4),
+		)
+
+		const total = 1000
+		var expiredCount atomic.Int32
+		for i := range total {
+			c.SetWithTTL(i, func(reason EvictReason) {
+				if reason == EvictExpired {
+					time.Sleep(time.Millisecond)
+					expiredCount.Add(1)
+				}
+			}, 50*time.Millisecond)
+		}
+
+		// A later key at 70ms must still be expired out of the cache on time by
+		// tickLoop (<= 75ms) even while workers are busy running the 1000 slow
+		// callbacks from the 50ms burst.
+		var secondFired atomic.Bool
+		c.SetWithTTL(total+1, func(reason EvictReason) {
+			if reason == EvictExpired {
+				secondFired.Store(true)
+			}
+		}, 70*time.Millisecond)
+
+		// At t=75ms: tickLoop must NOT have been blocked by the 1000x1ms callbacks
+		// (which take ~250ms across 4 workers), so key total+1 is already evicted.
+		time.Sleep(75 * time.Millisecond)
+		synctest.Wait()
+		if c.Has(total + 1) {
+			t.Fatal("expected tickLoop to expire key total+1 by 75ms without being blocked by workers")
+		}
+
+		// Wait for all 4 workers to finish the 1000x1ms burst (~250ms total, 4x faster than serial 1000ms).
+		time.Sleep(350 * time.Millisecond)
+		synctest.Wait()
+		c.Close()
+
+		if got := expiredCount.Load(); got != total {
+			t.Fatalf("expiredCount = %d, want %d", got, total)
+		}
+		if !secondFired.Load() {
+			t.Fatal("expected second task callback to have executed before Close returned")
+		}
+	})
+}
+
 func BenchmarkCacheSet(b *testing.B) {
 	c := New[int, int](WithShards(32), WithDefaultTTL(time.Minute))
 	defer c.Close()

@@ -8,12 +8,14 @@ const (
 	// treats the entry as immediately expired (not stored / deleted).
 	NoTTL time.Duration = -1
 
-	defaultShards      = 32
-	maxShards          = 1024
-	defaultWheelSize   = 3600 // 3600 x 1s = 1 hour near-term wheel window
-	fixedTickMs        = 1000 // fixed 1s time-wheel tick interval (m = 1000ms)
-	fixedTick          = time.Second
-	minEarlyWakeStepMs = 5 // coalesce sub-5ms early wakeups to keep error <= 5ms
+	defaultShards        = 32
+	maxShards            = 1024
+	defaultWheelSize     = 3600 // 3600 x 1s = 1 hour near-term wheel window
+	fixedTickMs          = 1000 // fixed 1s time-wheel tick interval (m = 1000ms)
+	fixedTick            = time.Second
+	subTickMs            = 5                         // 5ms sub-wheel granularity (<= 5ms precision)
+	subWheelSlots        = fixedTickMs/subTickMs + 1 // 201 slots covering offsets [0..1000ms]
+	evictWorkerChunkSize = 128                       // max items per batch sent to an eviction worker
 )
 
 type config struct {
@@ -22,6 +24,7 @@ type config struct {
 	maxEntries    int
 	defaultTTL    time.Duration
 	hasDefaultTTL bool
+	evictWorkers  int
 }
 
 // Option configures a Cache or EvictCache.
@@ -47,6 +50,9 @@ func buildConfig(options []Option) config {
 	}
 	if cfg.maxEntries < 0 {
 		cfg.maxEntries = 0
+	}
+	if cfg.evictWorkers < 0 {
+		cfg.evictWorkers = 0
 	}
 	if cfg.hasDefaultTTL && cfg.defaultTTL != NoTTL && cfg.defaultTTL <= 0 {
 		panic("cachex: invalid default TTL; must be > 0 or NoTTL")
@@ -104,5 +110,19 @@ func WithDefaultTTL(d time.Duration) Option {
 	return func(c *config) {
 		c.defaultTTL = d
 		c.hasDefaultTTL = true
+	}
+}
+
+// WithEvictWorkers configures a bounded pool of n background worker goroutines
+// to execute EvictCache expiration callbacks concurrently in batches (ignored
+// by plain Cache). Default is 0, which executes OnEvict synchronously outside
+// shard locks on the expiration goroutine.
+//
+// Enable this option (e.g. WithEvictWorkers(runtime.GOMAXPROCS(0))) when large
+// batches of entries may expire simultaneously so callbacks do not stall the
+// <= 5ms expiration scheduler.
+func WithEvictWorkers(n int) Option {
+	return func(c *config) {
+		c.evictWorkers = n
 	}
 }

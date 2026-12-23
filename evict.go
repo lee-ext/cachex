@@ -39,13 +39,21 @@ func (r EvictReason) String() string {
 // resources when an entry leaves the cache.
 //
 // OnEvict is always invoked outside shard locks (safe to call back into the
-// cache) and is guaranteed to run at most once per stored entry. Keep OnEvict
-// lightweight and non-blocking; offload slow I/O to another goroutine.
+// cache) and is guaranteed to run at most once per stored entry.
+//
+// WARNING: Do NOT perform synchronous slow or blocking operations (such as
+// network I/O, RPC calls, database writes, or disk flushes) inside OnEvict, as
+// they will stall the caller or delay the <= 5ms expiration scheduler. Spawn a
+// dedicated goroutine / push to an async queue for slow work, or configure
+// WithEvictWorkers for burst expirations.
 type Evictable interface {
 	OnEvict(reason EvictReason)
 }
 
 // EvictFunc adapts a function to Evictable (like http.HandlerFunc).
+//
+// WARNING: Avoid synchronous slow or blocking work inside the function; spawn
+// a separate goroutine (or push to an async queue) for slow operations.
 type EvictFunc func(reason EvictReason)
 
 // OnEvict invokes f(reason) if f is non-nil.
