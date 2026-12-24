@@ -33,7 +33,7 @@ type shard[K comparable, V any] struct {
 	mu          sync.RWMutex
 	epoch       time.Time
 	maxEntries  int
-	onEvict     func(V, EvictReason)
+	onEvict     func(K, V, EvictReason)
 	closed      bool
 	items       map[K]entry[V]
 	wheel       timeWheel[K]
@@ -42,7 +42,7 @@ type shard[K comparable, V any] struct {
 	_           [64]byte     // prevent false sharing between adjacent shards
 }
 
-func (s *shard[K, V]) init(epoch time.Time, cfg config, maxEntries int, onEvict func(V, EvictReason)) {
+func (s *shard[K, V]) init(epoch time.Time, cfg config, maxEntries int, onEvict func(K, V, EvictReason)) {
 	s.epoch = epoch
 	s.maxEntries = maxEntries
 	s.onEvict = onEvict
@@ -85,6 +85,7 @@ func (s *shard[K, V]) set(key K, value V, ttl time.Duration) int64 {
 		return 0
 	}
 	now := nowMs(s.epoch)
+	var evictKey K
 	var evictValue V
 	var evictReason EvictReason
 	var evicted bool
@@ -97,6 +98,7 @@ func (s *shard[K, V]) set(key K, value V, ttl time.Duration) int64 {
 	existing, exists := s.items[key]
 	if exists {
 		if s.onEvict != nil {
+			evictKey = key
 			evictValue = existing.value
 			if existing.expireAt > 0 && now >= existing.expireAt {
 				evictReason = EvictExpired
@@ -106,13 +108,13 @@ func (s *shard[K, V]) set(key K, value V, ttl time.Duration) int64 {
 			evicted = true
 		}
 	} else if s.maxEntries > 0 && len(s.items) >= s.maxEntries {
-		evictValue, evictReason, evicted = s.evictOneLocked(now)
+		evictKey, evictValue, evictReason, evicted = s.evictOneLocked(now)
 	}
 	earlyMs := s.putLocked(key, value, ttl, now, existing, exists)
 	s.mu.Unlock()
 
 	if evicted && s.onEvict != nil {
-		s.onEvict(evictValue, evictReason)
+		s.onEvict(evictKey, evictValue, evictReason)
 	}
 	return earlyMs
 }
@@ -122,6 +124,7 @@ func (s *shard[K, V]) setNX(key K, value V, ttl time.Duration) (stored bool, ear
 		return false, 0
 	}
 	now := nowMs(s.epoch)
+	var evictKey K
 	var evictValue V
 	var evictReason EvictReason
 	var evicted bool
@@ -138,18 +141,19 @@ func (s *shard[K, V]) setNX(key K, value V, ttl time.Duration) (stored bool, ear
 	}
 	if exists {
 		if s.onEvict != nil {
+			evictKey = key
 			evictValue = existing.value
 			evictReason = EvictExpired
 			evicted = true
 		}
 	} else if s.maxEntries > 0 && len(s.items) >= s.maxEntries {
-		evictValue, evictReason, evicted = s.evictOneLocked(now)
+		evictKey, evictValue, evictReason, evicted = s.evictOneLocked(now)
 	}
 	earlyMs = s.putLocked(key, value, ttl, now, existing, exists)
 	s.mu.Unlock()
 
 	if evicted && s.onEvict != nil {
-		s.onEvict(evictValue, evictReason)
+		s.onEvict(evictKey, evictValue, evictReason)
 	}
 	return true, earlyMs
 }
@@ -170,7 +174,7 @@ func (s *shard[K, V]) touch(key K, ttl time.Duration) (ok bool, earlyMs int64) {
 		delete(s.items, key)
 		s.mu.Unlock()
 		if s.onEvict != nil {
-			s.onEvict(existing.value, EvictExpired)
+			s.onEvict(key, existing.value, EvictExpired)
 		}
 		return false, 0
 	}
@@ -179,7 +183,7 @@ func (s *shard[K, V]) touch(key K, ttl time.Duration) (ok bool, earlyMs int64) {
 		s.maybeCompactOverflowLocked()
 		s.mu.Unlock()
 		if s.onEvict != nil {
-			s.onEvict(existing.value, EvictDeleted)
+			s.onEvict(key, existing.value, EvictDeleted)
 		}
 		return true, 0
 	}
@@ -296,7 +300,7 @@ func (s *shard[K, V]) take(key K) (V, bool) {
 
 	if existing.expireAt > 0 && nowMs(s.epoch) >= existing.expireAt {
 		if s.onEvict != nil {
-			s.onEvict(existing.value, EvictExpired)
+			s.onEvict(key, existing.value, EvictExpired)
 		}
 		return zero, false
 	}
@@ -332,7 +336,7 @@ func (s *shard[K, V]) delete(key K) {
 	if existing.expireAt > 0 && nowMs(s.epoch) >= existing.expireAt {
 		reason = EvictExpired
 	}
-	s.onEvict(existing.value, reason)
+	s.onEvict(key, existing.value, reason)
 }
 
 func (s *shard[K, V]) clear(reason EvictReason) {
@@ -345,7 +349,7 @@ func (s *shard[K, V]) close() {
 
 func (s *shard[K, V]) clearAndClose(reason EvictReason, markClosed bool) {
 	now := nowMs(s.epoch)
-	var evicted []evictedEntry[V]
+	var evicted []evictedEntry[K, V]
 
 	s.mu.Lock()
 	if s.closed {
@@ -356,13 +360,13 @@ func (s *shard[K, V]) clearAndClose(reason EvictReason, markClosed bool) {
 		s.closed = true
 	}
 	if s.onEvict != nil && len(s.items) > 0 {
-		evicted = make([]evictedEntry[V], 0, len(s.items))
-		for _, e := range s.items {
+		evicted = make([]evictedEntry[K, V], 0, len(s.items))
+		for k, e := range s.items {
 			r := reason
 			if e.expireAt > 0 && now >= e.expireAt {
 				r = EvictExpired
 			}
-			evicted = append(evicted, evictedEntry[V]{value: e.value, reason: r})
+			evicted = append(evicted, evictedEntry[K, V]{key: k, value: e.value, reason: r})
 		}
 	}
 	clear(s.items)
@@ -371,7 +375,7 @@ func (s *shard[K, V]) clearAndClose(reason EvictReason, markClosed bool) {
 	s.mu.Unlock()
 
 	for _, item := range evicted {
-		s.onEvict(item.value, item.reason)
+		s.onEvict(item.key, item.value, item.reason)
 	}
 }
 
@@ -405,9 +409,9 @@ func (s *shard[K, V]) isLiveLocked(key K, version uint64) bool {
 // nextEarlyMs, and—on idle ticks—pre-sorts overflow completely OUTSIDE s.mu.
 func (s *shard[K, V]) onWheelTick(
 	now int64,
-	buf []evictedEntry[V],
-	dispatch func([]evictedEntry[V]) []evictedEntry[V],
-) []evictedEntry[V] {
+	buf []evictedEntry[K, V],
+	dispatch func([]evictedEntry[K, V]) []evictedEntry[K, V],
+) []evictedEntry[K, V] {
 	var sortBatch []expireItem[K]
 	var sortGen uint64
 
@@ -425,7 +429,7 @@ func (s *shard[K, V]) onWheelTick(
 		if cur.expireAt > 0 && now >= cur.expireAt {
 			delete(s.items, key)
 			if s.onEvict != nil {
-				buf = append(buf, evictedEntry[V]{value: cur.value, reason: EvictExpired})
+				buf = append(buf, evictedEntry[K, V]{key: key, value: cur.value, reason: EvictExpired})
 			}
 			return true
 		}
@@ -440,7 +444,7 @@ func (s *shard[K, V]) onWheelTick(
 		if now >= cur.expireAt {
 			delete(s.items, key)
 			if s.onEvict != nil {
-				buf = append(buf, evictedEntry[V]{value: cur.value, reason: EvictExpired})
+				buf = append(buf, evictedEntry[K, V]{key: key, value: cur.value, reason: EvictExpired})
 			}
 			return 0, false, true
 		}
@@ -474,9 +478,9 @@ func (s *shard[K, V]) onWheelTick(
 // onEarlyTick drains due 5ms sub-slots and refreshes nextEarlyMs.
 func (s *shard[K, V]) onEarlyTick(
 	now int64,
-	buf []evictedEntry[V],
-	dispatch func([]evictedEntry[V]) []evictedEntry[V],
-) []evictedEntry[V] {
+	buf []evictedEntry[K, V],
+	dispatch func([]evictedEntry[K, V]) []evictedEntry[K, V],
+) []evictedEntry[K, V] {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -490,7 +494,7 @@ func (s *shard[K, V]) onEarlyTick(
 		if cur.expireAt > 0 && now >= cur.expireAt {
 			delete(s.items, key)
 			if s.onEvict != nil {
-				buf = append(buf, evictedEntry[V]{value: cur.value, reason: EvictExpired})
+				buf = append(buf, evictedEntry[K, V]{key: key, value: cur.value, reason: EvictExpired})
 			}
 			return true
 		}
@@ -511,8 +515,9 @@ func (s *shard[K, V]) maybeCompactOverflowLocked() {
 	}
 }
 
-func (s *shard[K, V]) evictOneLocked(now int64) (V, EvictReason, bool) {
-	var zero V
+func (s *shard[K, V]) evictOneLocked(now int64) (K, V, EvictReason, bool) {
+	var zeroK K
+	var zeroV V
 	var victimKey K
 	var victim entry[V]
 	var hasVictim bool
@@ -520,7 +525,7 @@ func (s *shard[K, V]) evictOneLocked(now int64) (V, EvictReason, bool) {
 	for k, e := range s.items {
 		if e.expireAt > 0 && now >= e.expireAt {
 			delete(s.items, k)
-			return e.value, EvictExpired, true
+			return k, e.value, EvictExpired, true
 		}
 		if !hasVictim || isBetterVictim(e, victim) {
 			victimKey = k
@@ -534,9 +539,9 @@ func (s *shard[K, V]) evictOneLocked(now int64) (V, EvictReason, bool) {
 	}
 	if hasVictim {
 		delete(s.items, victimKey)
-		return victim.value, EvictCapacity, true
+		return victimKey, victim.value, EvictCapacity, true
 	}
-	return zero, 0, false
+	return zeroK, zeroV, 0, false
 }
 
 func isBetterVictim[V any](cand, cur entry[V]) bool {

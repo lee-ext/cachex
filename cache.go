@@ -23,12 +23,12 @@ type Cache[K comparable, V any] struct {
 	epoch         time.Time
 	defaultTTL    time.Duration
 	hasDefaultTTL bool
-	onEvict       func(V, EvictReason)
+	onEvict       func(K, V, EvictReason)
 
 	nextWakeupMs atomic.Int64
 	wakeCh       chan struct{}
 
-	evictCh  chan []evictedEntry[V]
+	evictCh  chan []evictedEntry[K, V]
 	workerWG sync.WaitGroup
 
 	closed    atomic.Bool
@@ -37,11 +37,11 @@ type Cache[K comparable, V any] struct {
 	wg        sync.WaitGroup
 }
 
-// EvictCache is a Cache whose values implement Evictable.
-// V.OnEvict is invoked outside shard locks (exactly once per entry) on
-// expiration, capacity eviction, deletion, replacement, or Close.
+// EvictCache is a Cache whose values implement Evictable[K].
+// V.OnEvict(key, reason) is invoked outside shard locks (exactly once per entry)
+// on expiration, capacity eviction, deletion, replacement, or Close.
 // Use Take to remove an entry and transfer ownership without invoking OnEvict.
-type EvictCache[K comparable, V Evictable] struct {
+type EvictCache[K comparable, V Evictable[K]] struct {
 	*Cache[K, V]
 }
 
@@ -50,16 +50,16 @@ func New[K comparable, V any](options ...Option) *Cache[K, V] {
 	return newCache[K, V](nil, options)
 }
 
-// NewEvict creates and starts a new EvictCache whose values implement Evictable.
-func NewEvict[K comparable, V Evictable](options ...Option) *EvictCache[K, V] {
+// NewEvict creates and starts a new EvictCache whose values implement Evictable[K].
+func NewEvict[K comparable, V Evictable[K]](options ...Option) *EvictCache[K, V] {
 	return &EvictCache[K, V]{
-		Cache: newCache[K, V](func(value V, reason EvictReason) {
-			value.OnEvict(reason)
+		Cache: newCache[K, V](func(key K, value V, reason EvictReason) {
+			value.OnEvict(key, reason)
 		}, options),
 	}
 }
 
-func newCache[K comparable, V any](onEvict func(V, EvictReason), options []Option) *Cache[K, V] {
+func newCache[K comparable, V any](onEvict func(K, V, EvictReason), options []Option) *Cache[K, V] {
 	cfg := buildConfig(options)
 	epoch := time.Now()
 	maxPerShard := 0
@@ -84,7 +84,7 @@ func newCache[K comparable, V any](onEvict func(V, EvictReason), options []Optio
 
 	if onEvict != nil && cfg.evictWorkers > 0 {
 		bufSize := max(cfg.evictWorkers*4, 64)
-		c.evictCh = make(chan []evictedEntry[V], bufSize)
+		c.evictCh = make(chan []evictedEntry[K, V], bufSize)
 		for range cfg.evictWorkers {
 			c.workerWG.Go(c.evictWorkerLoop)
 		}
@@ -97,18 +97,18 @@ func newCache[K comparable, V any](onEvict func(V, EvictReason), options []Optio
 func (c *Cache[K, V]) evictWorkerLoop() {
 	for batch := range c.evictCh {
 		for _, item := range batch {
-			c.onEvict(item.value, item.reason)
+			c.onEvict(item.key, item.value, item.reason)
 		}
 	}
 }
 
-func (c *Cache[K, V]) dispatchEvicted(buf []evictedEntry[V]) []evictedEntry[V] {
+func (c *Cache[K, V]) dispatchEvicted(buf []evictedEntry[K, V]) []evictedEntry[K, V] {
 	if len(buf) == 0 {
 		return buf
 	}
 	if c.evictCh == nil {
 		for _, item := range buf {
-			c.onEvict(item.value, item.reason)
+			c.onEvict(item.key, item.value, item.reason)
 		}
 	} else {
 		for start := 0; start < len(buf); start += evictWorkerChunkSize {
@@ -139,7 +139,7 @@ func (c *Cache[K, V]) tickLoop() {
 	timer := time.NewTimer(fixedTick)
 	defer timer.Stop()
 
-	var evictBuf []evictedEntry[V]
+	var evictBuf []evictedEntry[K, V]
 	for {
 		now := nowMs(c.epoch)
 		wheelDue := now >= nextWheelMs

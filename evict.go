@@ -46,24 +46,27 @@ func (r EvictReason) String() string {
 // they will stall the caller or delay the <= 5ms expiration scheduler. Spawn a
 // dedicated goroutine / push to an async queue for slow work, or configure
 // WithEvictWorkers for burst expirations.
-type Evictable interface {
-	OnEvict(reason EvictReason)
+type Evictable[K comparable] interface {
+	OnEvict(key K, reason EvictReason)
 }
 
-// EvictFunc adapts a function to Evictable (like http.HandlerFunc).
+// EvictFunc adapts a function to Evictable[K] (like http.HandlerFunc).
+// Because key is passed to the callback, a single stateless EvictFunc[K] can
+// be reused across all delayed tasks with zero per-task closure allocations.
 //
 // WARNING: Avoid synchronous slow or blocking work inside the function; spawn
 // a separate goroutine (or push to an async queue) for slow operations.
-type EvictFunc func(reason EvictReason)
+type EvictFunc[K comparable] func(key K, reason EvictReason)
 
-// OnEvict invokes f(reason) if f is non-nil.
-func (f EvictFunc) OnEvict(reason EvictReason) {
+// OnEvict invokes f(key, reason) if f is non-nil.
+func (f EvictFunc[K]) OnEvict(key K, reason EvictReason) {
 	if f != nil {
-		f(reason)
+		f(key, reason)
 	}
 }
 
-type evictedEntry[V any] struct {
+type evictedEntry[K comparable, V any] struct {
+	key    K
 	value  V
 	reason EvictReason
 }

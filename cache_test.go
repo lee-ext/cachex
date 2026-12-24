@@ -159,8 +159,8 @@ func TestLazyExpirationBeforeTick(t *testing.T) {
 
 func TestSubTickPrecisionWithin5ms(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		// 10s wheel window: tests near (<1s), wheel (1..10s), and overflow (>10s).
-		c := NewEvict[string, EvictFunc](
+		// 10s wheel window: tests sub-wheel (<1s), wheel (1..10s), and overflow (>10s).
+		c := NewEvict[int, EvictFunc[int]](
 			WithShards(4),
 			WithWheelSize(10),
 		)
@@ -172,18 +172,18 @@ func TestSubTickPrecisionWithin5ms(t *testing.T) {
 			350 * time.Millisecond,
 			1250 * time.Millisecond,
 			3250 * time.Millisecond,
-			12350 * time.Millisecond, // lands in overflow, then wheel, then near
+			12350 * time.Millisecond, // lands in overflow, then wheel, then sub-wheel
 		}
 
 		start := time.Now()
 		firedAt := make([]atomic.Int64, len(ttls))
+		var handler EvictFunc[int] = func(key int, reason EvictReason) {
+			if reason == EvictExpired {
+				firedAt[key].Store(time.Since(start).Milliseconds())
+			}
+		}
 		for i, ttl := range ttls {
-			idx := i
-			c.SetWithTTL(fmt.Sprintf("k-%d", i), func(reason EvictReason) {
-				if reason == EvictExpired {
-					firedAt[idx].Store(time.Since(start).Milliseconds())
-				}
-			}, ttl)
+			c.SetWithTTL(i, handler, ttl)
 		}
 
 		time.Sleep(13 * time.Second)
@@ -201,7 +201,7 @@ func TestSubTickPrecisionWithin5ms(t *testing.T) {
 
 func TestBurstShortTTLsCoalescedWithin5ms(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := NewEvict[int, EvictFunc](
+		c := NewEvict[int, EvictFunc[int]](
 			WithShards(8),
 			WithWheelSize(16),
 		)
@@ -210,14 +210,14 @@ func TestBurstShortTTLsCoalescedWithin5ms(t *testing.T) {
 		const count = 200
 		start := time.Now()
 		firedAt := make([]atomic.Int64, count)
+		var handler EvictFunc[int] = func(key int, reason EvictReason) {
+			if reason == EvictExpired {
+				firedAt[key].Store(time.Since(start).Milliseconds())
+			}
+		}
 		for i := range count {
-			idx := i
 			ttl := time.Duration(i+1) * time.Millisecond
-			c.SetWithTTL(i, func(reason EvictReason) {
-				if reason == EvictExpired {
-					firedAt[idx].Store(time.Since(start).Milliseconds())
-				}
-			}, ttl)
+			c.SetWithTTL(i, handler, ttl)
 		}
 
 		time.Sleep(250 * time.Millisecond)
@@ -711,57 +711,59 @@ func TestOverflowShrinkOnEmpty(t *testing.T) {
 	})
 }
 
-type trackedResource struct {
+type trackedResource[K comparable] struct {
 	name   string
 	calls  atomic.Int32
 	reason atomic.Int32
-	onCall func(reason EvictReason)
+	gotKey atomic.Value
+	onCall func(key K, reason EvictReason)
 }
 
-func (r *trackedResource) OnEvict(reason EvictReason) {
+func (r *trackedResource[K]) OnEvict(key K, reason EvictReason) {
 	r.calls.Add(1)
 	r.reason.Store(int32(reason))
+	r.gotKey.Store(key)
 	if r.onCall != nil {
-		r.onCall(reason)
+		r.onCall(key, reason)
 	}
 }
 
 func TestEvictableReasons(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := NewEvict[string, *trackedResource](
+		c := NewEvict[string, *trackedResource[string]](
 			WithShards(1),
 			WithWheelSize(60),
 			WithMaxEntries(3),
 		)
 
-		rReplaced := &trackedResource{name: "replaced"}
-		rDeleted := &trackedResource{name: "deleted"}
-		rExpired := &trackedResource{name: "expired"}
-		rClosed := &trackedResource{name: "closed"}
+		rReplaced := &trackedResource[string]{name: "replaced"}
+		rDeleted := &trackedResource[string]{name: "deleted"}
+		rExpired := &trackedResource[string]{name: "expired"}
+		rClosed := &trackedResource[string]{name: "closed"}
 
 		// 1. EvictReplaced
 		c.SetWithTTL("k1", rReplaced, time.Minute)
 		c.SetWithTTL("k1", rDeleted, time.Minute)
-		if rReplaced.calls.Load() != 1 || EvictReason(rReplaced.reason.Load()) != EvictReplaced {
-			t.Fatalf("rReplaced: calls=%d reason=%v, want 1 replaced", rReplaced.calls.Load(), EvictReason(rReplaced.reason.Load()))
+		if rReplaced.calls.Load() != 1 || EvictReason(rReplaced.reason.Load()) != EvictReplaced || rReplaced.gotKey.Load() != "k1" {
+			t.Fatalf("rReplaced: calls=%d reason=%v key=%v, want 1 replaced k1", rReplaced.calls.Load(), EvictReason(rReplaced.reason.Load()), rReplaced.gotKey.Load())
 		}
 
 		// 2. EvictDeleted
 		c.Delete("k1")
-		if rDeleted.calls.Load() != 1 || EvictReason(rDeleted.reason.Load()) != EvictDeleted {
-			t.Fatalf("rDeleted: calls=%d reason=%v, want 1 deleted", rDeleted.calls.Load(), EvictReason(rDeleted.reason.Load()))
+		if rDeleted.calls.Load() != 1 || EvictReason(rDeleted.reason.Load()) != EvictDeleted || rDeleted.gotKey.Load() != "k1" {
+			t.Fatalf("rDeleted: calls=%d reason=%v key=%v, want 1 deleted k1", rDeleted.calls.Load(), EvictReason(rDeleted.reason.Load()), rDeleted.gotKey.Load())
 		}
 
 		// 3. EvictExpired (proactive wheel tick)
 		c.SetWithTTL("exp", rExpired, 2*time.Second)
 		time.Sleep(2010 * time.Millisecond)
 		synctest.Wait()
-		if rExpired.calls.Load() != 1 || EvictReason(rExpired.reason.Load()) != EvictExpired {
-			t.Fatalf("rExpired: calls=%d reason=%v, want 1 expired", rExpired.calls.Load(), EvictReason(rExpired.reason.Load()))
+		if rExpired.calls.Load() != 1 || EvictReason(rExpired.reason.Load()) != EvictExpired || rExpired.gotKey.Load() != "exp" {
+			t.Fatalf("rExpired: calls=%d reason=%v key=%v, want 1 expired exp", rExpired.calls.Load(), EvictReason(rExpired.reason.Load()), rExpired.gotKey.Load())
 		}
 
 		// 4. EvictCapacity (MaxEntries = 3)
-		capItems := []*trackedResource{
+		capItems := []*trackedResource[string]{
 			{name: "c1"}, {name: "c2"}, {name: "c3"}, {name: "c4"},
 		}
 		c.SetWithTTL("c1", capItems[0], time.Minute)
@@ -770,7 +772,7 @@ func TestEvictableReasons(t *testing.T) {
 		c.SetWithTTL("c4", capItems[3], time.Minute)
 		capEvicted := 0
 		for _, item := range capItems {
-			if item.calls.Load() == 1 && EvictReason(item.reason.Load()) == EvictCapacity {
+			if item.calls.Load() == 1 && EvictReason(item.reason.Load()) == EvictCapacity && item.gotKey.Load() == item.name {
 				capEvicted++
 			}
 		}
@@ -782,8 +784,8 @@ func TestEvictableReasons(t *testing.T) {
 		c.Clear()
 		c.SetWithTTL("stay", rClosed, NoTTL)
 		c.Close()
-		if rClosed.calls.Load() != 1 || EvictReason(rClosed.reason.Load()) != EvictClosed {
-			t.Fatalf("rClosed: calls=%d reason=%v, want 1 closed", rClosed.calls.Load(), EvictReason(rClosed.reason.Load()))
+		if rClosed.calls.Load() != 1 || EvictReason(rClosed.reason.Load()) != EvictClosed || rClosed.gotKey.Load() != "stay" {
+			t.Fatalf("rClosed: calls=%d reason=%v key=%v, want 1 closed stay", rClosed.calls.Load(), EvictReason(rClosed.reason.Load()), rClosed.gotKey.Load())
 		}
 		// Calling Close again must not double-evict.
 		c.Close()
@@ -795,20 +797,20 @@ func TestEvictableReasons(t *testing.T) {
 
 func TestEvictableReentrantNoDeadlock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var c *EvictCache[string, *trackedResource]
-		c = NewEvict[string, *trackedResource](
+		var c *EvictCache[string, *trackedResource[string]]
+		c = NewEvict[string, *trackedResource[string]](
 			WithShards(1),
 			WithWheelSize(16),
 		)
 		defer c.Close()
 
-		res := &trackedResource{
+		res := &trackedResource[string]{
 			name: "reentrant",
-			onCall: func(reason EvictReason) {
+			onCall: func(key string, reason EvictReason) {
 				// Re-enter Cache methods from inside OnEvict; must never deadlock.
 				_ = c.Len()
 				_, _ = c.Get("other")
-				c.SetWithTTL("reborn", &trackedResource{name: "reborn"}, time.Minute)
+				c.SetWithTTL("reborn:"+key, &trackedResource[string]{name: "reborn"}, time.Minute)
 			},
 		}
 
@@ -819,16 +821,16 @@ func TestEvictableReentrantNoDeadlock(t *testing.T) {
 		if res.calls.Load() != 1 {
 			t.Fatalf("res calls = %d, want 1", res.calls.Load())
 		}
-		if !c.Has("reborn") {
+		if !c.Has("reborn:k") {
 			t.Fatal("expected re-entrant Set inside OnEvict to succeed")
 		}
 	})
 }
 
 func TestPlainCacheDoesNotInvokeOnEvict(t *testing.T) {
-	c := New[string, *trackedResource](WithShards(4), WithDefaultTTL(NoTTL))
+	c := New[string, *trackedResource[string]](WithShards(4), WithDefaultTTL(NoTTL))
 
-	res := &trackedResource{name: "plain"}
+	res := &trackedResource[string]{name: "plain"}
 	c.Set("res", res)
 	c.Delete("res")
 	c.Close()
@@ -840,7 +842,7 @@ func TestPlainCacheDoesNotInvokeOnEvict(t *testing.T) {
 
 func TestEvictFunc(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := NewEvict[string, EvictFunc](
+		c := NewEvict[string, EvictFunc[string]](
 			WithShards(1),
 			WithWheelSize(16),
 			WithDefaultTTL(250*time.Millisecond),
@@ -848,9 +850,11 @@ func TestEvictFunc(t *testing.T) {
 		defer c.Close()
 
 		var gotReason atomic.Int32
+		var gotKey atomic.Value
 		var calls atomic.Int32
-		c.Set("fn", func(reason EvictReason) {
+		c.Set("fn", func(key string, reason EvictReason) {
 			calls.Add(1)
+			gotKey.Store(key)
 			gotReason.Store(int32(reason))
 		})
 		// Nil EvictFunc must not panic on eviction.
@@ -859,21 +863,21 @@ func TestEvictFunc(t *testing.T) {
 		time.Sleep(260 * time.Millisecond)
 		synctest.Wait()
 
-		if calls.Load() != 1 || EvictReason(gotReason.Load()) != EvictExpired {
-			t.Fatalf("EvictFunc: calls=%d reason=%v, want 1 expired", calls.Load(), EvictReason(gotReason.Load()))
+		if calls.Load() != 1 || EvictReason(gotReason.Load()) != EvictExpired || gotKey.Load() != "fn" {
+			t.Fatalf("EvictFunc: calls=%d reason=%v key=%v, want 1 expired fn", calls.Load(), EvictReason(gotReason.Load()), gotKey.Load())
 		}
 	})
 }
 
 func TestTakeTransfersOwnershipWithoutOnEvict(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := NewEvict[string, *trackedResource](
+		c := NewEvict[string, *trackedResource[string]](
 			WithShards(1),
 			WithWheelSize(16),
 		)
 		defer c.Close()
 
-		live := &trackedResource{name: "live"}
+		live := &trackedResource[string]{name: "live"}
 		c.SetWithTTL("live", live, time.Minute)
 
 		got, ok := c.Take("live")
@@ -891,11 +895,11 @@ func TestTakeTransfersOwnershipWithoutOnEvict(t *testing.T) {
 		}
 
 		// Test shard.take on a lazily expired entry directly (before background tick).
-		var s shard[string, *trackedResource]
-		s.init(time.Now(), defaultConfig(), 0, func(v *trackedResource, r EvictReason) {
-			v.OnEvict(r)
+		var s shard[string, *trackedResource[string]]
+		s.init(time.Now(), defaultConfig(), 0, func(k string, v *trackedResource[string], r EvictReason) {
+			v.OnEvict(k, r)
 		})
-		expired := &trackedResource{name: "expired"}
+		expired := &trackedResource[string]{name: "expired"}
 		s.set("exp", expired, time.Second)
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
@@ -903,20 +907,20 @@ func TestTakeTransfersOwnershipWithoutOnEvict(t *testing.T) {
 		if got, ok := s.take("exp"); ok || got != nil {
 			t.Fatalf("take(exp) = (%v, %v), want (nil, false)", got, ok)
 		}
-		if expired.calls.Load() != 1 || EvictReason(expired.reason.Load()) != EvictExpired {
-			t.Fatalf("expired take: calls=%d reason=%v, want 1 expired", expired.calls.Load(), EvictReason(expired.reason.Load()))
+		if expired.calls.Load() != 1 || EvictReason(expired.reason.Load()) != EvictExpired || expired.gotKey.Load() != "exp" {
+			t.Fatalf("expired take: calls=%d reason=%v key=%v, want 1 expired exp", expired.calls.Load(), EvictReason(expired.reason.Load()), expired.gotKey.Load())
 		}
 	})
 }
 
 func TestConcurrentClosePreventsOrphanEntries(t *testing.T) {
-	c := NewEvict[int, *trackedResource](WithShards(8), WithDefaultTTL(time.Minute))
+	c := NewEvict[int, *trackedResource[int]](WithShards(8), WithDefaultTTL(time.Minute))
 
 	var wg sync.WaitGroup
 	for g := range 8 {
 		wg.Go(func() {
 			for i := range 500 {
-				c.Set(g*1000+i, &trackedResource{})
+				c.Set(g*1000+i, &trackedResource[int]{})
 			}
 		})
 	}
@@ -999,7 +1003,7 @@ func TestOffLockOverflowSortMergeAndClear(t *testing.T) {
 
 func TestEvictWorkersBurstAndClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := NewEvict[int, EvictFunc](
+		c := NewEvict[int, EvictFunc[int]](
 			WithShards(4),
 			WithWheelSize(16),
 			WithEvictWorkers(4),
@@ -1007,21 +1011,22 @@ func TestEvictWorkersBurstAndClose(t *testing.T) {
 
 		const total = 1000
 		var expiredCount atomic.Int32
+		var handler EvictFunc[int] = func(key int, reason EvictReason) {
+			if reason == EvictExpired {
+				time.Sleep(time.Millisecond)
+				expiredCount.Add(1)
+			}
+		}
 		for i := range total {
-			c.SetWithTTL(i, func(reason EvictReason) {
-				if reason == EvictExpired {
-					time.Sleep(time.Millisecond)
-					expiredCount.Add(1)
-				}
-			}, 50*time.Millisecond)
+			c.SetWithTTL(i, handler, 50*time.Millisecond)
 		}
 
 		// A later key at 70ms must still be expired out of the cache on time by
 		// tickLoop (<= 75ms) even while workers are busy running the 1000 slow
 		// callbacks from the 50ms burst.
 		var secondFired atomic.Bool
-		c.SetWithTTL(total+1, func(reason EvictReason) {
-			if reason == EvictExpired {
+		c.SetWithTTL(total+1, func(key int, reason EvictReason) {
+			if reason == EvictExpired && key == total+1 {
 				secondFired.Store(true)
 			}
 		}, 70*time.Millisecond)

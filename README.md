@@ -10,7 +10,7 @@
 - **Zero-config `<= 5ms` expiration accuracy across any TTL (1ms to years)**: Combines a 5ms bitset sub-wheel (`[0, 1s)`), a fixed 1s wheel (`[1s, 1h)`), and an off-lock pre-sorted overflow slice (`> 1h`)—no tick interval to tune, no O(N) full-table cleanup scans, and **zero sorting inside shard locks**.
 - **GC-friendly flat memory layout**: Contiguous slices with `clear()` and `int64` monotonic millisecond timestamps instead of pointer-heavy linked lists, trees, or per-entry `time.Timer` heaps—cutting memory by ~46% and GC object count by ~50% vs `time.AfterFunc` under 100k delayed tasks.
 - **Zero goroutine storms under burst expirations**: 100,000 simultaneous expirations run smoothly on 1 scheduler goroutine (or a bounded `WithEvictWorkers(n)` batch pool) instead of spawning tens of thousands of `AfterFunc` goroutines.
-- **Compile-time resource lifecycle (`EvictCache`) & ownership transfer (`Take`)**: Zero reflection and zero dynamic dispatch—plain `Cache[K, V]` has zero callback overhead, while `EvictCache[K, V Evictable]` guarantees lock-free, exactly-once cleanup (`EvictExpired`, `EvictCapacity`, `EvictDeleted`, `EvictReplaced`, `EvictClosed`) and doubles as a full-featured keyed delayed-task scheduler (`EvictFunc` + `TouchWithTTL` + `Take`).
+- **Compile-time resource lifecycle (`EvictCache`) & ownership transfer (`Take`)**: Zero reflection and zero dynamic dispatch—plain `Cache[K, V]` has zero callback overhead, while `EvictCache[K, V Evictable[K]]` passes `key` directly to `OnEvict(key K, reason EvictReason)` for lock-free, exactly-once cleanup (`EvictExpired`, `EvictCapacity`, `EvictDeleted`, `EvictReplaced`, `EvictClosed`) and doubles as a zero-closure-alloc keyed delayed-task scheduler (`EvictFunc[K]` + `TouchWithTTL` + `Take`).
 
 ## Architecture & Design
 
@@ -23,7 +23,7 @@
   - Versioned entries (`version uint64`) eliminate O(N) removal scans on overwrite/delete, with automatic zombie compaction and lazy expiration on `Get`.
 - **Monotonic Clock**: Expiration timestamps are stored as `int64` millisecond offsets from an epoch (`time.Since(epoch).Milliseconds()`), avoiding `time.Time` pointer/GC overhead and NTP clock jumps.
 - **Optional Bounded Capacity**: `WithMaxEntries(n)` uses Redis-style 5-key random sampling eviction (expired first, then earliest-expiring, then oldest) with zero extra memory overhead.
-- **Compile-Time Resource Cleanup (`EvictCache[K, V Evictable]`) & `Take`**: Plain `Cache[K, V]` accepts any `V` with zero eviction hook overhead (no reflection, no runtime type assertions). Use `NewEvict[K, V]` when `V` implements `Evictable` (`OnEvict(reason EvictReason)`) to guarantee lock-free, exactly-once cleanup on expiration, capacity eviction, deletion, replacement, or `Close()`. Use `Take(key)` to atomically remove and reclaim ownership without triggering `OnEvict`.
+- **Compile-Time Resource Cleanup (`EvictCache[K, V Evictable[K]]`) & `Take`**: Plain `Cache[K, V]` accepts any `V` with zero eviction hook overhead (no reflection, no runtime type assertions). Use `NewEvict[K, V]` when `V` implements `Evictable[K]` (`OnEvict(key K, reason EvictReason)`) to guarantee lock-free, exactly-once cleanup on expiration, capacity eviction, deletion, replacement, or `Close()`. Use `Take(key)` to atomically remove and reclaim ownership without triggering `OnEvict`.
 
 ## Install
 
@@ -75,23 +75,26 @@ func main() {
 > - Passing `0` or any other non-positive duration to `*WithTTL` treats the entry as immediately expired (not stored / deletes any existing entry).
 > - Calling `Set`, `SetNX`, or `Touch` without configuring `WithDefaultTTL` panics (fail-fast).
 
-## Keyed Delayed Tasks (`EvictCache` + `EvictFunc` + `Take`)
+## Keyed Delayed Tasks (`EvictCache` + `EvictFunc[K]` + `Take`)
 
-Because `cachex` shares a single adaptive timer across a 3-tier sharded time wheel (`<= 5ms` precision, no tick interval to configure), `EvictCache[K, EvictFunc]` doubles as a lightweight keyed delayed-task scheduler—with O(1) schedule, reschedule/debounce (`TouchWithTTL`), silent cancel (`Take`), and graceful shutdown (`Close`):
+Because `cachex` shares a single adaptive timer across a 3-tier sharded time wheel (`<= 5ms` precision, no tick interval to configure), `EvictCache[K, EvictFunc[K]]` doubles as a lightweight keyed delayed-task scheduler—with O(1) schedule, reschedule/debounce (`TouchWithTTL`), silent cancel (`Take`), graceful shutdown (`Close`), and zero per-task closure allocations when reusing a stateless handler:
 
 ```go
-tasks := cachex.NewEvict[string, cachex.EvictFunc](
-	cachex.WithWheelSize(600),                   // 10m 1s-slot wheel; longer delays use overflow
+tasks := cachex.NewEvict[string, cachex.EvictFunc[string]](
+	cachex.WithWheelSize(600),                      // 10m 1s-slot wheel; longer delays use overflow
 	cachex.WithEvictWorkers(runtime.GOMAXPROCS(0)), // optional bounded batch worker pool for burst expirations
 )
 defer tasks.Close()
 
-// Schedule a delayed task (e.g., message ACK timeout).
-tasks.SetWithTTL("ack:msg-1001", func(reason cachex.EvictReason) {
+// Reuse one stateless handler across all tasks (0 closure allocations per Set).
+var onAckTimeout cachex.EvictFunc[string] = func(msgID string, reason cachex.EvictReason) {
 	if reason == cachex.EvictExpired {
-		fmt.Println("ACK timeout for msg-1001")
+		fmt.Println("ACK timeout for", msgID)
 	}
-}, 5*time.Second)
+}
+
+// Schedule a delayed task (e.g., message ACK timeout).
+tasks.SetWithTTL("ack:msg-1001", onAckTimeout, 5*time.Second)
 
 // Reschedule / debounce without allocating a new timer.
 tasks.TouchWithTTL("ack:msg-1001", 10*time.Second)
