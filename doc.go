@@ -6,8 +6,10 @@
 // cache-line isolation for scalable concurrent reads. A single adaptive
 // background goroutine drives each shard's lazily allocated 3-tier time wheel
 // (201 x 5ms bitset sub-wheel, fixed 1s wheel with immediate post-drain slot
-// release, and off-lock pre-sorted overflow slice), skipping write locks on
-// NoTTL-only shards.
+// release, and off-lock pre-sorted overflow slice with an in-lock revolution
+// fallback), skipping write locks on NoTTL-only shards with zero sorting on the
+// sub-wheel and 1s wheel hot paths. Actual callback latency depends on OS
+// scheduling, lock contention, and callback load.
 //
 // Configure Builder.OnEvict to receive (key, value, reason) notifications
 // outside shard locks (with per-entry panic isolation for background timer and

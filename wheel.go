@@ -17,7 +17,8 @@ const (
 type scheduleTier uint8
 
 const (
-	tierSub scheduleTier = iota + 1
+	tierNone scheduleTier = iota
+	tierSub
 	tierWheel
 	tierOverflow
 )
@@ -193,7 +194,7 @@ func (w *timeWheel[K]) nextSubExpireMs() int64 {
 
 // drainSubUpTo drains all occupied sub-slots with index <= maxSub (inclusive)
 // using the bitset. It reports whether any live work occurred.
-func (w *timeWheel[K]) drainSubUpTo(maxSub int, onItem func(key K, version uint64) (int64, slotOutcome)) bool {
+func (w *timeWheel[K]) drainSubUpTo(maxSub int, onItem func(key K, version uint64, targetTier scheduleTier) (int64, uint64, slotOutcome)) bool {
 	if maxSub < 0 {
 		return false
 	}
@@ -225,7 +226,7 @@ func (w *timeWheel[K]) drainSubUpTo(maxSub int, onItem func(key K, version uint6
 	return didWork
 }
 
-func (w *timeWheel[K]) drainSubSlot(subIdx int, onItem func(key K, version uint64) (int64, slotOutcome)) bool {
+func (w *timeWheel[K]) drainSubSlot(subIdx int, onItem func(key K, version uint64, targetTier scheduleTier) (int64, uint64, slotOutcome)) bool {
 	slot := w.subSlots[subIdx]
 	w.clearSubBit(subIdx)
 	if len(slot) == 0 {
@@ -233,7 +234,7 @@ func (w *timeWheel[K]) drainSubSlot(subIdx int, onItem func(key K, version uint6
 	}
 	didWork := false
 	for _, item := range slot {
-		if _, outcome := onItem(item.key, item.version); outcome == slotExpired {
+		if _, _, outcome := onItem(item.key, item.version, tierNone); outcome == slotExpired {
 			didWork = true
 		}
 	}
@@ -247,7 +248,7 @@ func (w *timeWheel[K]) drainSubSlot(subIdx int, onItem func(key K, version uint6
 }
 
 // expireSub drains all sub-slots due at or before now.
-func (w *timeWheel[K]) expireSub(now int64, onItem func(key K, version uint64) (int64, slotOutcome)) bool {
+func (w *timeWheel[K]) expireSub(now int64, onItem func(key K, version uint64, targetTier scheduleTier) (int64, uint64, slotOutcome)) bool {
 	diff := now - w.baseMs()
 	if diff < 0 {
 		return false
@@ -257,15 +258,17 @@ func (w *timeWheel[K]) expireSub(now int64, onItem func(key K, version uint64) (
 
 // advance advances the 1s wheel up to now:
 //  1. Drains all remaining sub-slots of the previous 1s bucket (all <= now).
-//  2. Advances currentTick and drains each due 1s wheel slot; entries with
-//     remaining sub-second TTL promote directly into the new sub-wheel in O(1).
-//  3. Promotes overflow on revolution boundaries.
+//  2. Advances currentTick and drains each due 1s wheel slot; live entries with
+//     remaining sub-second TTL promote directly into the new sub-wheel in O(1)
+//     with their version tier flag updated.
+//  3. Promotes live overflow entries on revolution boundaries (filtering
+//     zombies and updating version tier flags).
 //  4. Drains any newly promoted sub-slots already due at now.
 //
 // It reports whether any live expiration or promotion occurred.
 func (w *timeWheel[K]) advance(
 	now int64,
-	onItem func(key K, version uint64) (int64, slotOutcome),
+	onItem func(key K, version uint64, targetTier scheduleTier) (int64, uint64, slotOutcome),
 ) bool {
 	if now <= w.startMs {
 		return false
@@ -314,7 +317,7 @@ func (w *timeWheel[K]) advance(
 	return didWork
 }
 
-func (w *timeWheel[K]) drainSlot(idx int, onItem func(key K, version uint64) (int64, slotOutcome)) bool {
+func (w *timeWheel[K]) drainSlot(idx int, onItem func(key K, version uint64, targetTier scheduleTier) (int64, uint64, slotOutcome)) bool {
 	slot := w.slots[idx]
 	if len(slot) == 0 {
 		return false
@@ -325,28 +328,34 @@ func (w *timeWheel[K]) drainSlot(idx int, onItem func(key K, version uint64) (in
 	w.slots[idx] = nil
 	didWork := false
 	for _, item := range slot {
-		expireAt, outcome := onItem(item.key, item.version)
+		expireAt, promotedVer, outcome := onItem(item.key, item.version, tierSub)
 		switch outcome {
 		case slotExpired:
 			didWork = true
 		case slotPromote:
 			subIdx := w.subIndex(expireAt)
-			w.addSub(subIdx, item.key, item.version)
+			w.addSub(subIdx, item.key, promotedVer)
 			didWork = true
 		}
 	}
 	return didWork
 }
 
-// shouldPreSortOverflow reports whether an idle wheel tick should pre-sort
-// overflow outside the shard lock.
-func (w *timeWheel[K]) shouldPreSortOverflow() bool {
+// shouldPreSortOverflow reports whether this wheel tick should detach and
+// pre-sort overflow outside the shard lock:
+//   - Always triggers inside preSortWindowTicks before revolution (even when
+//     didWork is true) so busy shards avoid in-lock revolution sorts.
+//   - Otherwise triggers on idle ticks (!didWork) after preSortCooldownTicks.
+func (w *timeWheel[K]) shouldPreSortOverflow(didWork bool) bool {
 	if w.overflowSorted || len(w.overflow) == 0 {
 		return false
 	}
 	n := int64(w.wheelSize)
 	ticksUntilRev := n - (w.currentTick % n)
-	return ticksUntilRev <= preSortWindowTicks || w.currentTick-w.lastOverflowSortTick >= preSortCooldownTicks
+	if ticksUntilRev <= preSortWindowTicks {
+		return true
+	}
+	return !didWork && w.currentTick-w.lastOverflowSortTick >= preSortCooldownTicks
 }
 
 // takeOverflowForSort detaches the overflow slice so the caller can sort it
@@ -381,7 +390,7 @@ func (w *timeWheel[K]) sortOverflow() {
 	w.lastOverflowSortTick = w.currentTick
 }
 
-func (w *timeWheel[K]) promoteOverflow(now int64, onItem func(key K, version uint64) (int64, slotOutcome)) bool {
+func (w *timeWheel[K]) promoteOverflow(now int64, onItem func(key K, version uint64, targetTier scheduleTier) (int64, uint64, slotOutcome)) bool {
 	if len(w.overflow) == 0 {
 		return false
 	}
@@ -407,22 +416,31 @@ func (w *timeWheel[K]) promoteOverflow(now int64, onItem func(key K, version uin
 	didWork := false
 	for _, item := range w.overflow[cut:] {
 		if item.expireAt <= now {
-			if _, outcome := onItem(item.key, item.version); outcome == slotExpired {
+			if _, _, outcome := onItem(item.key, item.version, tierNone); outcome == slotExpired {
 				didWork = true
 			}
 			continue
 		}
 		b := w.bucket(item.expireAt)
+		targetTier := tierWheel
 		if b <= w.currentTick {
-			subIdx := w.subIndex(item.expireAt)
-			w.addSub(subIdx, item.key, item.version)
-			didWork = true
-			continue
+			targetTier = tierSub
 		}
-		w.ensureSlots()
-		idx := int(b % n)
-		w.slots[idx] = append(w.slots[idx], wheelItem[K]{key: item.key, version: item.version})
-		didWork = true
+		expireAt, promotedVer, outcome := onItem(item.key, item.version, targetTier)
+		switch outcome {
+		case slotExpired:
+			didWork = true
+		case slotPromote:
+			if targetTier == tierSub {
+				subIdx := w.subIndex(expireAt)
+				w.addSub(subIdx, item.key, promotedVer)
+			} else {
+				w.ensureSlots()
+				idx := int(b % n)
+				w.slots[idx] = append(w.slots[idx], wheelItem[K]{key: item.key, version: promotedVer})
+			}
+			didWork = true
+		}
 	}
 
 	clear(w.overflow[cut:])

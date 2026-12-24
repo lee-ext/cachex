@@ -1531,6 +1531,167 @@ func TestCacheAndShard128BIsolation(t *testing.T) {
 	}
 }
 
+func TestWheelToSubPromotionUpdatesFlagAndReusesSubSlot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewBuilder[string, int]().Shards(1).WheelSize(16).Build()
+		defer c.Close()
+
+		// Lands in 1s wheel slot 1 (bucket 1).
+		c.SetWithTTL("k", 0, 1250*time.Millisecond)
+		s := &c.shards[0]
+		s.mu.RLock()
+		verBefore := s.items["k"].version
+		s.mu.RUnlock()
+		if (verBefore&inWheelFlag) == 0 || (verBefore&inSubWheelFlag) != 0 {
+			t.Fatalf("expected inWheelFlag set before promotion, got %#x", verBefore)
+		}
+
+		// Advance 1s so the 1s wheel promotes "k" into the 5ms sub-wheel.
+		time.Sleep(time.Second)
+		synctest.Wait()
+
+		s.mu.RLock()
+		verPromoted := s.items["k"].version
+		s.mu.RUnlock()
+		if (verPromoted&inWheelFlag) != 0 || (verPromoted&inSubWheelFlag) == 0 {
+			t.Fatalf("expected inSubWheelFlag set after promotion, got %#x", verPromoted)
+		}
+		if (verPromoted &^ versionFlagsMask) != (verBefore &^ versionFlagsMask) {
+			t.Fatalf("expected sequence bits preserved on promotion: before=%#x after=%#x", verBefore, verPromoted)
+		}
+
+		// Repeated same-sub-slot overwrites & touches must reuse the promoted slot.
+		for i := 1; i <= 100; i++ {
+			c.SetWithTTL("k", i, 250*time.Millisecond)
+			if !c.TouchWithTTL("k", 250*time.Millisecond) {
+				t.Fatalf("touch %d failed", i)
+			}
+		}
+		s.mu.RLock()
+		curVer := s.items["k"].version
+		totalSubItems := 0
+		for _, slot := range s.wheel.subSlots {
+			totalSubItems += len(slot)
+		}
+		s.mu.RUnlock()
+		if curVer != verPromoted {
+			t.Fatalf("version changed from %#x to %#x on same-sub-slot reuse", verPromoted, curVer)
+		}
+		if totalSubItems != 1 {
+			t.Fatalf("totalSubItems = %d, want 1 (zero zombie buildup after promotion)", totalSubItems)
+		}
+
+		time.Sleep(255 * time.Millisecond)
+		synctest.Wait()
+		if c.Has("k") || c.Len() != 0 {
+			t.Fatalf("expected promoted key to expire, has=%v len=%d", c.Has("k"), c.Len())
+		}
+	})
+}
+
+func TestOverflowPromotionUpdatesFlagsReusesSlotsAndDropsZombies(t *testing.T) {
+	// 1. Live overflow entry promoted to 1s wheel gets inWheelFlag and reuses its 1s slot.
+	synctest.Test(t, func(t *testing.T) {
+		c := NewBuilder[string, int]().Shards(1).WheelSize(4).Build()
+		defer c.Close()
+
+		c.SetWithTTL("far", 0, 7*time.Second)
+		s := &c.shards[0]
+		s.mu.RLock()
+		verOverflow := s.items["far"].version
+		s.mu.RUnlock()
+		if (verOverflow & versionFlagsMask) != 0 {
+			t.Fatalf("expected no tier flags in overflow, got %#x", verOverflow)
+		}
+
+		// Advance to revolution at 4s: "far" promotes from overflow into 1s wheel slot.
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+
+		s.mu.RLock()
+		verWheel := s.items["far"].version
+		s.mu.RUnlock()
+		if (verWheel & inWheelFlag) == 0 {
+			t.Fatalf("expected inWheelFlag after overflow->wheel promotion, got %#x", verWheel)
+		}
+
+		// Overwrite/touch within the same 1s bucket (3s remaining -> bucket 7) reuses slot.
+		for i := 1; i <= 50; i++ {
+			c.SetWithTTL("far", i, 3*time.Second)
+			if !c.TouchWithTTL("far", 3*time.Second) {
+				t.Fatalf("touch %d failed", i)
+			}
+		}
+		s.mu.RLock()
+		curVer := s.items["far"].version
+		totalWheelItems := 0
+		for _, slot := range s.wheel.slots {
+			totalWheelItems += len(slot)
+		}
+		s.mu.RUnlock()
+		if curVer != verWheel || totalWheelItems != 1 {
+			t.Fatalf("expected reused 1s slot (ver=%#x vs %#x, totalWheelItems=%d)", curVer, verWheel, totalWheelItems)
+		}
+
+		time.Sleep(3010 * time.Millisecond)
+		synctest.Wait()
+		if c.Has("far") || c.Len() != 0 {
+			t.Fatalf("expected promoted overflow key to expire, has=%v len=%d", c.Has("far"), c.Len())
+		}
+	})
+
+	// 2. Deleted zombie in overflow is dropped during promoteOverflow without allocating 1s slots.
+	synctest.Test(t, func(t *testing.T) {
+		c := NewBuilder[string, int]().Shards(1).WheelSize(4).Build()
+		defer c.Close()
+
+		c.SetWithTTL("ghost", 1, 7*time.Second)
+		c.Delete("ghost")
+
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+
+		s := &c.shards[0]
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if len(s.wheel.overflow) != 0 {
+			t.Fatalf("expected overflow empty after zombie promotion drop, got %d", len(s.wheel.overflow))
+		}
+		if s.wheel.slots != nil {
+			t.Fatal("expected dead overflow zombie not to allocate 1s wheel slots")
+		}
+	})
+}
+
+func TestBusyShardPreSortsOverflowNearRevolution(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewBuilder[string, int]().Shards(1).WheelSize(20).Build()
+		defer c.Close()
+
+		// Unsorted overflow entries (> 20s).
+		c.SetWithTTL("o3", 3, 120*time.Second)
+		c.SetWithTTL("o1", 1, 40*time.Second)
+		c.SetWithTTL("o2", 2, 80*time.Second)
+
+		// Keep every single 1s tick busy (didWork == true) from t=1..15s.
+		for sec := 1; sec <= 15; sec++ {
+			c.SetWithTTL(fmt.Sprintf("busy-%d", sec), sec, time.Duration(sec)*time.Second)
+		}
+
+		// Advance into the pre-revolution window (ticksUntilRev <= 10 at t=10s+).
+		time.Sleep(12 * time.Second)
+		synctest.Wait()
+
+		s := &c.shards[0]
+		s.mu.RLock()
+		sorted := s.wheel.overflowSorted
+		s.mu.RUnlock()
+		if !sorted {
+			t.Fatal("expected busy shard to pre-sort overflow off-lock inside pre-revolution window")
+		}
+	})
+}
+
 func BenchmarkCacheSet(b *testing.B) {
 	c := NewBuilder[int, int]().Shards(32).DefaultTTL(time.Minute).Build()
 	defer c.Close()

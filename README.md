@@ -4,10 +4,10 @@
 
 ## Features & Advantages
 
-- **Zero dependencies & minimal API (~600 LOC)**: Pure Go standard library (`hash/maphash.Comparable`, `slices.SortFunc`, `clear`, `iter.Seq2`, `math/bits`, `sync.WaitGroup.Go`). Only two core public concepts: `Cache[K, V]` (configured via `Builder[K, V]`) and `EvictReason`.
-- **Nanosecond-level, zero-allocation hot paths**: ~12 ns parallel `Get`, ~17 ns single `Get`, ~24 ns `Set`—all **0 B/op, 0 allocs/op**, with zero serialization overhead for native Go types (`Cache[K comparable, V any]`).
+- **Zero dependencies & minimal API**: Pure Go standard library (`hash/maphash.Comparable`, `slices.SortFunc`, `clear`, `iter.Seq2`, `math/bits`, `sync.WaitGroup.Go`). Compact ~1.6k LOC codebase with only two core public concepts: `Cache[K, V]` (configured via `Builder[K, V]`) and `EvictReason`.
+- **Nanosecond-level, zero-allocation hot paths**: ~10–12 ns parallel `Get`, ~18 ns single `Get`, ~25 ns `Set`—all **0 B/op, 0 allocs/op**, with zero serialization overhead for native Go types (`Cache[K comparable, V any]`).
 - **Strong consistency (Read-Your-Own-Writes)**: Unlike async-buffer caches, every `Set`, `SetNX`, `Touch`, `Delete`, and `Take` is immediately visible to subsequent reads.
-- **Zero-config `<= 5ms` expiration accuracy across any TTL (1ms to years)**: Combines a 5ms bitset sub-wheel (`[0, 1s)`), a fixed 1s wheel (`[1s, 1h)`), and an off-lock pre-sorted overflow slice (`> 1h`)—no tick interval to tune, no O(N) full-table cleanup scans, and **zero sorting inside shard locks**.
+- **Zero-config 5ms sub-wheel granularity across any TTL (1ms to years)**: Combines a 5ms bitset sub-wheel (`[0, 1s)`), a fixed 1s wheel (`[1s, 1h)`), and a pre-sorted overflow slice (`> 1h`)—no tick interval to tune, no O(N) full-table cleanup scans, and **zero hot-path sorting** (actual callback latency depends on OS scheduling, lock contention, and callback load).
 - **GC-friendly flat memory layout**: Contiguous slices with `clear()` and `int64` monotonic millisecond timestamps instead of pointer-heavy linked lists, trees, or per-entry `time.Timer` heaps—cutting memory by ~46% and GC object count by ~50% vs `time.AfterFunc` under 100k delayed tasks.
 - **Zero goroutine storms under burst expirations**: 100,000 simultaneous expirations run smoothly on 1 scheduler goroutine (or a bounded `.EvictWorkers(n)` batch pool) instead of spawning tens of thousands of `AfterFunc` goroutines.
 - **Unified resource cleanup (`.OnEvict`) & ownership transfer (`Take`)**: Register one `.OnEvict(func(key K, value V, reason EvictReason))` callback on `Builder[K, V]` to capture shared context once and receive lock-free, exactly-once cleanup (`EvictExpired`, `EvictCapacity`, `EvictDeleted`, `EvictReplaced`, `EvictClosed`). Plain caches without `.OnEvict` skip all eviction tracking, while `Cache[K, struct{}]` (0-byte value) doubles as a zero-closure-alloc keyed delayed-task scheduler.
@@ -16,14 +16,14 @@
 
 - **Sharded `sync.RWMutex` + 128B Cache-Line Isolation**: Keys are partitioned across power-of-two shards using `hash/maphash.Comparable` (supporting any `K comparable` with hardware-accelerated hashing and zero third-party dependencies), with 128-byte cache-line isolation on both each shard and the scheduler wakeup state in `Cache` to prevent false sharing on both x86-64 (64B) and Apple Silicon (128B). Reads acquire only `RLock`—even single hot keys scale across all CPU cores without write-lock upgrades.
 - **Single Adaptive Expiration Driver (Zero Tick Configuration)**: Only one lightweight background goroutine drives all shards on a fixed 1-second wheel tick (`m = 1000ms`), skipping write locks on `NoTTL`-only shards and waking early on the exact occupied 5ms sub-wheel slot (`bits.TrailingZeros64` in O(1) + Dekker wakeup protocol). Actual callback latency depends on OS scheduling, lock contention, and callback load.
-- **Zero In-Lock Sorting (3-Tier Lazy Architecture)**:
-  - **5ms `subSlots` bitset wheel (`[0, 1s)`)**: Lazily allocated 201 x 5ms slots + `[4]uint64` occupancy bitset give O(1) insert, O(1) next-wakeup lookup, same-5ms-slot overwrite dedup, small buffer reuse, and **zero sorting** under sub-second bursts.
-  - **Fixed 1s `slots` (`[1s, 1h)`)**: Lazily allocated O(1) floor-indexed wheel slots that release each drained slot's backing slice immediately (and free the slot array on `Clear()` / `Close()`). High-frequency overwrites within the same 1s bucket reuse the slot entry with zero zombie buildup; fractional-second remainders promote seamlessly into `subSlots` in O(1) when their 1s slot arrives.
-  - **Off-lock pre-sorted `overflow` (`> 1h`)**: Long TTLs append in O(1) and are detached during idle ticks, **sorted completely outside the shard lock** (zero read/write lock contention), and merged back before wheel revolution with `epochGen` staleness protection.
-  - Versioned entries (`version uint64`) eliminate O(N) removal scans on overwrite/delete, with automatic zombie compaction and lazy expiration on `Get`.
+- **3-Tier Lazy Time Wheel (Zero Hot-Path Sorting)**:
+  - **5ms `subSlots` bitset wheel (`[0, 1s)`)**: Lazily allocated 201 x 5ms slots + `[4]uint64` occupancy bitset give O(1) insert, O(1) next-wakeup lookup, same-5ms-slot overwrite dedup (preserved across 1s -> 5ms and `overflow` -> 5ms promotions), small buffer reuse, and **zero sorting** under sub-second bursts.
+  - **Fixed 1s `slots` (`[1s, 1h)`)**: Lazily allocated O(1) floor-indexed wheel slots that release each drained slot's backing slice immediately (and free the slot array on `Clear()` / `Close()`). Same-bucket overwrites (including after `overflow` -> 1s promotion) reuse the slot entry with zero zombie buildup; fractional-second remainders promote seamlessly into `subSlots` in O(1). Cross-bucket overwrites / `Touch` retain a stale key copy in the old slot until that slot drains (for long-TTL + frequent-`Touch` workloads, configure a smaller `.WheelSize`).
+  - **Pre-sorted `overflow` (`> 1h`)**: Long TTLs append in O(1), are detached and pre-sorted outside the shard lock on idle ticks and in the pre-revolution window (with an in-lock fallback sort only if unsorted entries remain at revolution), drop stale zombies before promoting into lower tiers, and guard merges with `epochGen`.
+  - Versioned entries (`version uint64`) eliminate O(N) removal scans on overwrite/delete, with automatic overflow zombie compaction and lazy expiration on `Get`.
 - **Monotonic Clock**: Expiration timestamps are stored as `int64` millisecond offsets from an epoch (`time.Since(epoch).Milliseconds()`), avoiding `time.Time` pointer/GC overhead and NTP clock jumps. Timed writes and renewals read the clock under the shard write lock so lock-wait time does not consume short TTLs, while `NoTTL` writes defer clock reads unless needed. `Take` and `Delete` check deadlines before overflow compaction.
-- **Optional Bounded Capacity**: `.MaxEntries(n)` gives each shard a quota of `ceil(n / shards)` and samples up to 5 entries (expired first, then earliest-expiring, then oldest version) with zero extra memory overhead.
-- **Unified Resource Cleanup (`.OnEvict`) & `Take`**: Configure `.OnEvict(fn)` on `Builder[K, V]` to receive `(key, value, reason)` outside shard locks (at most once per entry, with per-entry panic isolation for background timer and `Close()` callbacks, and an optional bounded batch worker pool via `.EvictWorkers(n)`—a full queue backpressures the scheduler and workers may complete callbacks out of order). Use `Take(key)` to atomically remove and reclaim ownership without triggering `OnEvict`. Plain caches without `.OnEvict` skip all eviction tracking.
+- **Optional Bounded Capacity**: `.MaxEntries(n)` gives each shard a quota of `ceil(n / shards)` (approximate global limit, not strict LRU) and samples up to 5 entries (expired first, then earliest-expiring, then oldest version) with zero extra memory overhead.
+- **Unified Resource Cleanup (`.OnEvict`) & `Take`**: Configure `.OnEvict(fn)` on `Builder[K, V]` to receive `(key, value, reason)` outside shard locks at most once per entry. Foreground mutations (`Set`, `Delete`, `Clear`, `Close`) invoke `OnEvict` synchronously on the calling goroutine, while background expirations run on the scheduler goroutine or an optional bounded batch worker pool via `.EvictWorkers(n)` (a full queue backpressures the scheduler and workers may complete callbacks out of order). Background timer and `Close()` callbacks isolate panics per entry, while ordinary mutations propagate panics. Use `Take(key)` to atomically remove and reclaim ownership without triggering `OnEvict`. Plain caches without `.OnEvict` skip all eviction tracking.
 
 ## Install
 
@@ -77,7 +77,7 @@ func main() {
 
 ## Keyed Delayed Tasks (`Cache[K, struct{}]` / `Cache[K, Payload]` + `.OnEvict` + `Take`)
 
-Because `cachex` shares a single adaptive timer across a 3-tier sharded time wheel (`<= 5ms` precision, zero in-lock sorting, no tick interval to configure), `Cache[K, struct{}]` (0-byte value) or `Cache[K, Payload]` with `.OnEvict(...)` doubles as a lightweight keyed delayed-task scheduler with zero per-task closure allocations:
+Because `cachex` shares a single adaptive timer across a 3-tier sharded time wheel (5ms sub-wheel granularity, zero hot-path sorting, no tick interval to configure), `Cache[K, struct{}]` (0-byte value) or `Cache[K, Payload]` with `.OnEvict(...)` doubles as a lightweight keyed delayed-task scheduler with zero per-task closure allocations:
 
 ```go
 tasks := cachex.NewBuilder[string, struct{}]().
@@ -137,7 +137,7 @@ Measured on Apple M6 (Go 1.27.5) with 100,000 keyed delayed tasks (`cachex`: 32 
 | **Read-your-own-writes** | Yes | **No** (async/eventual) | Yes | Yes | **Yes (strong consistency, atomic `SetNX`/`Touch`/`Take`)** |
 | **Expiration** | Periodic **O(N) full scan** | Background buckets/queues | Ring overwrite / fixed TTL | Heap / linked list (pointer-heavy) | **5ms bitset sub-wheel + 1s wheel + off-lock pre-sorted overflow** |
 | **Types & Serialization** | `any` (boxing) | Generics | `[]byte` only (needs marshal) | Generics | **Native `Cache[K comparable, V any]`, zero serialization** |
-| **Dependencies & Size** | Light, legacy | Heavy (thousands of LOC) | Medium | Light–medium | **0 dependencies, ~600 LOC** |
+| **Dependencies & Size** | Light, legacy | Heavy (thousands of LOC) | Medium | Light–medium | **0 dependencies, ~1.6k LOC** |
 
 ## License
 

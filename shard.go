@@ -244,13 +244,7 @@ func (s *shard[K, V]) putLocked(key K, value V, ttl time.Duration, now int64, ex
 	}
 
 	s.version++
-	version := s.version &^ versionFlagsMask
-	switch newTier {
-	case tierWheel:
-		version |= inWheelFlag
-	case tierSub:
-		version |= inSubWheelFlag
-	}
+	version := withTierFlag(s.version, newTier)
 
 	notifyMs := int64(0)
 	if earlyMs := s.wheel.addClassified(key, version, expireAt, newBucket, newTier); earlyMs > 0 {
@@ -426,23 +420,41 @@ func (s *shard[K, V]) isLiveLocked(key K, version uint64) bool {
 	return ok && cur.version == version
 }
 
-func (s *shard[K, V]) checkSlotLocked(key K, version uint64, now int64, buf *[]evictedEntry[K, V]) (int64, slotOutcome) {
+func withTierFlag(version uint64, tier scheduleTier) uint64 {
+	var flag uint64
+	switch tier {
+	case tierWheel:
+		flag = inWheelFlag
+	case tierSub:
+		flag = inSubWheelFlag
+	}
+	return (version &^ versionFlagsMask) | flag
+}
+
+func (s *shard[K, V]) checkSlotLocked(key K, version uint64, now int64, targetTier scheduleTier, buf *[]evictedEntry[K, V]) (int64, uint64, slotOutcome) {
 	cur, ok := s.items[key]
 	if !ok || cur.version != version || cur.expireAt <= 0 {
-		return 0, slotStale
+		return 0, 0, slotStale
 	}
 	if now >= cur.expireAt {
 		delete(s.items, key)
 		if s.onEvict != nil {
 			*buf = append(*buf, evictedEntry[K, V]{key: key, value: cur.value, reason: EvictExpired})
 		}
-		return 0, slotExpired
+		return 0, 0, slotExpired
 	}
-	return cur.expireAt, slotPromote
+	if targetTier != tierNone {
+		newVer := withTierFlag(cur.version, targetTier)
+		cur.version = newVer
+		s.items[key] = cur
+		return cur.expireAt, newVer, slotPromote
+	}
+	return 0, 0, slotStale
 }
 
 // onWheelTick advances the 1s wheel, drains due 5ms sub-slots, refreshes
-// nextEarlyMs, and—on idle ticks—pre-sorts overflow completely OUTSIDE s.mu.
+// nextEarlyMs, and pre-sorts overflow completely OUTSIDE s.mu on idle ticks or
+// inside the pre-revolution window.
 func (s *shard[K, V]) onWheelTick(
 	now int64,
 	buf []evictedEntry[K, V],
@@ -457,10 +469,10 @@ func (s *shard[K, V]) onWheelTick(
 		return buf
 	}
 
-	didWork := s.wheel.advance(now, func(key K, version uint64) (int64, slotOutcome) {
-		return s.checkSlotLocked(key, version, now, &buf)
+	didWork := s.wheel.advance(now, func(key K, version uint64, targetTier scheduleTier) (int64, uint64, slotOutcome) {
+		return s.checkSlotLocked(key, version, now, targetTier, &buf)
 	})
-	if !didWork && s.wheel.shouldPreSortOverflow() {
+	if s.wheel.shouldPreSortOverflow(didWork) {
 		sortBatch, sortGen = s.wheel.takeOverflowForSort()
 	}
 	s.nextEarlyMs.Store(s.wheel.nextSubExpireMs())
@@ -494,8 +506,8 @@ func (s *shard[K, V]) onEarlyTick(
 		s.mu.Unlock()
 		return buf
 	}
-	s.wheel.expireSub(now, func(key K, version uint64) (int64, slotOutcome) {
-		return s.checkSlotLocked(key, version, now, &buf)
+	s.wheel.expireSub(now, func(key K, version uint64, targetTier scheduleTier) (int64, uint64, slotOutcome) {
+		return s.checkSlotLocked(key, version, now, targetTier, &buf)
 	})
 	s.nextEarlyMs.Store(s.wheel.nextSubExpireMs())
 	s.mu.Unlock()

@@ -11,8 +11,11 @@ import (
 
 // Cache is a concurrent, sharded in-memory TTL cache and keyed delayed-task
 // wheel backed by per-shard sync.RWMutex, a fixed 1-second time wheel paired
-// with a 5ms bitset sub-wheel (<= 5ms precision, zero in-lock sorting), and an
-// off-lock pre-sorted overflow slice.
+// with a 5ms bitset sub-wheel (zero hot-path sorting; actual callback latency
+// depends on OS scheduling, lock contention, and callback load), and a
+// pre-sorted overflow slice (detached off-lock on idle ticks and in the
+// pre-revolution window, with an in-lock fallback sort only if unsorted entries
+// remain at revolution).
 //
 // Configure Builder.OnEvict to handle evicted entries (or run keyed delayed
 // tasks with Cache[K, struct{}] or Cache[K, Payload]). Plain caches without
