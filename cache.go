@@ -88,7 +88,7 @@ func newCache[K comparable, V any](rawCfg config, onEvict func(K, V, EvictReason
 func (c *Cache[K, V]) evictWorkerLoop() {
 	for batch := range c.evictCh {
 		for _, item := range batch {
-			c.onEvict(item.key, item.value, item.reason)
+			item.notifyIsolated(c.onEvict)
 		}
 	}
 }
@@ -99,7 +99,7 @@ func (c *Cache[K, V]) dispatchEvicted(buf []evictedEntry[K, V]) []evictedEntry[K
 	}
 	if c.evictCh == nil {
 		for _, item := range buf {
-			c.onEvict(item.key, item.value, item.reason)
+			item.notifyIsolated(c.onEvict)
 		}
 	} else {
 		for start := 0; start < len(buf); start += evictWorkerChunkSize {
@@ -223,7 +223,7 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
 	if c.closed.Load() {
 		return
 	}
-	if early := c.shardFor(key).set(key, value, ttl); early > 0 {
+	if _, early := c.shardFor(key).set(key, value, ttl, false); early > 0 {
 		c.notifyEarly(early)
 	}
 }
@@ -245,7 +245,7 @@ func (c *Cache[K, V]) SetNXWithTTL(key K, value V, ttl time.Duration) bool {
 	if c.closed.Load() {
 		return false
 	}
-	stored, early := c.shardFor(key).setNX(key, value, ttl)
+	stored, early := c.shardFor(key).set(key, value, ttl, true)
 	if early > 0 {
 		c.notifyEarly(early)
 	}
@@ -332,7 +332,8 @@ func (c *Cache[K, V]) Clear() {
 }
 
 // Len returns the approximate number of entries across all shards in O(shards)
-// time. Expired entries are removed proactively by the time wheel and lazily on read.
+// time. Reads hide expired entries immediately, though they may still count
+// toward Len until removed by the time wheel or a mutation.
 func (c *Cache[K, V]) Len() int {
 	if c.closed.Load() {
 		return 0

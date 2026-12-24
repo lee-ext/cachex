@@ -174,7 +174,7 @@ func TestLazyExpirationBeforeTick(t *testing.T) {
 		var s shard[string, string]
 		s.init(time.Now(), defaultConfig(), 0, nil)
 
-		s.set("k", "v", 500*time.Millisecond)
+		s.set("k", "v", 500*time.Millisecond, false)
 		if v, _, ok := s.get("k"); !ok || v != "v" {
 			t.Fatalf("expected live key before TTL, got (%q, %v)", v, ok)
 		}
@@ -857,7 +857,7 @@ func TestTakeTransfersOwnershipWithoutOnEvict(t *testing.T) {
 			v.record(k, r)
 		})
 		expired := &trackedResource{name: "expired"}
-		s.set("exp", expired, time.Second)
+		s.set("exp", expired, time.Second, false)
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
 
@@ -1073,12 +1073,15 @@ func TestLazyWheelSlotsAndPhaseLock(t *testing.T) {
 		}
 		s.mu.RUnlock()
 
-		// 2. After Clear at a mid-second offset, sub-second-only and overflow-only
-		// workloads must also stay accurate (and overflow->slots promotion works).
+		// 2. After Clear, the 1s slots array is freed, and sub-second-only
+		// workloads still expire accurately at a mid-second offset.
 		c.Clear()
-		if s.hasTimed.Load() {
-			t.Fatal("expected hasTimed=false after Clear")
+		s.mu.RLock()
+		if s.wheel.slots != nil || s.hasTimed.Load() {
+			s.mu.RUnlock()
+			t.Fatal("expected slots=nil and hasTimed=false after Clear")
 		}
+		s.mu.RUnlock()
 		c.SetWithTTL("sub-only", 3, 80*time.Millisecond)
 		time.Sleep(85 * time.Millisecond)
 		synctest.Wait()
@@ -1150,21 +1153,21 @@ func TestNoTTLOverwriteAndSetNXLazyClock(t *testing.T) {
 			reasons = append(reasons, r)
 			mu.Unlock()
 		})
-		s.set("exp", 10, time.Second)
+		s.set("exp", 10, time.Second, false)
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
 
-		if stored, _ := s.setNX("exp", 20, NoTTL); !stored {
+		if stored, _ := s.set("exp", 20, NoTTL, true); !stored {
 			t.Fatal("expected setNX(NoTTL) on lazily expired entry to succeed")
 		}
-		s.set("exp2", 30, time.Second)
+		s.set("exp2", 30, time.Second, false)
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
-		s.set("exp2", 40, NoTTL)
+		s.set("exp2", 40, NoTTL, false)
 
 		// Touch with NoTTL and 0 on lazily expired entries must report false and fire EvictExpired.
-		s.set("exp3", 50, time.Second)
-		s.set("exp4", 60, time.Second)
+		s.set("exp3", 50, time.Second, false)
+		s.set("exp4", 60, time.Second, false)
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
 		if ok, _ := s.touch("exp3", NoTTL); ok {
@@ -1188,6 +1191,122 @@ func TestNoTTLOverwriteAndSetNXLazyClock(t *testing.T) {
 			if reasons[i] != want[i] {
 				t.Fatalf("reasons[%d] = %v, want %v (all=%v)", i, reasons[i], want[i], reasons)
 			}
+		}
+	})
+}
+
+func TestMainWheelSlotBufferReleasedOnDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := NewBuilder[int, int]().Shards(1).WheelSize(10).Build()
+		defer c.Close()
+
+		for i := range 200 {
+			c.SetWithTTL(i, i, 2*time.Second)
+		}
+
+		time.Sleep(2100 * time.Millisecond)
+		synctest.Wait()
+
+		s := &c.shards[0]
+		s.mu.RLock()
+		for i, slot := range s.wheel.slots {
+			if slot != nil {
+				s.mu.RUnlock()
+				t.Fatalf("slot[%d] not released after drain: len=%d cap=%d", i, len(slot), cap(slot))
+			}
+		}
+		s.mu.RUnlock()
+	})
+}
+
+func TestOnEvictPanicIsolationTimerWorkersAndClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// 1. Synchronous timer callbacks isolate panics per entry and keep tickLoop alive.
+		var okExpired atomic.Int32
+		c := NewBuilder[string, int]().
+			Shards(1).
+			WheelSize(16).
+			OnEvict(func(key string, _ int, reason EvictReason) {
+				if key == "boom" {
+					panic("callback boom")
+				}
+				if reason == EvictExpired {
+					okExpired.Add(1)
+				}
+			}).
+			Build()
+
+		c.SetWithTTL("boom", 1, 40*time.Millisecond)
+		c.SetWithTTL("ok1", 2, 40*time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+
+		// Subsequent expiration must still fire (tickLoop survived the panic).
+		c.SetWithTTL("ok2", 3, 40*time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+
+		if got := okExpired.Load(); got != 2 {
+			t.Fatalf("sync okExpired = %d, want 2", got)
+		}
+
+		// Ordinary mutations must propagate panics to the caller.
+		c.SetWithTTL("boom", 4, NoTTL)
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatal("expected Delete callback panic to propagate to caller")
+				}
+			}()
+			c.Delete("boom")
+		}()
+
+		// Close must isolate panics per entry and still notify all remaining entries across shards.
+		var closedCount atomic.Int32
+		cClose := NewBuilder[int, int]().
+			Shards(4).
+			OnEvict(func(key int, _ int, reason EvictReason) {
+				if key%2 == 0 {
+					panic("close boom")
+				}
+				if reason == EvictClosed {
+					closedCount.Add(1)
+				}
+			}).
+			Build()
+		for i := range 20 {
+			cClose.SetWithTTL(i, i, NoTTL)
+		}
+		cClose.Close()
+		if got := closedCount.Load(); got != 10 {
+			t.Fatalf("closedCount = %d, want 10", got)
+		}
+		c.Close()
+
+		// 2. Worker-pool timer callbacks isolate panics per entry without crashing workers.
+		var workerOK atomic.Int32
+		cWorkers := NewBuilder[int, int]().
+			Shards(2).
+			WheelSize(16).
+			EvictWorkers(2).
+			OnEvict(func(key int, _ int, reason EvictReason) {
+				if key%5 == 0 {
+					panic("worker boom")
+				}
+				if reason == EvictExpired {
+					workerOK.Add(1)
+				}
+			}).
+			Build()
+		for i := range 50 {
+			cWorkers.SetWithTTL(i, i, 40*time.Millisecond)
+		}
+		time.Sleep(60 * time.Millisecond)
+		synctest.Wait()
+		cWorkers.Close()
+
+		if got := workerOK.Load(); got != 40 {
+			t.Fatalf("workerOK = %d, want 40", got)
 		}
 	})
 }

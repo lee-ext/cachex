@@ -40,3 +40,13 @@ type evictedEntry[K comparable, V any] struct {
 	value  V
 	reason EvictReason
 }
+
+// notifyIsolated invokes onEvict and recovers any panic so a failing callback
+// on a background expiration goroutine or during Close cannot crash the process
+// or prevent remaining entries from being notified.
+func (e evictedEntry[K, V]) notifyIsolated(onEvict func(K, V, EvictReason)) {
+	defer func() {
+		_ = recover()
+	}()
+	onEvict(e.key, e.value, e.reason)
+}

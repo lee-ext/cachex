@@ -106,9 +106,9 @@ func (b Builder[K, V]) WheelSize(slots int) Builder[K, V] {
 }
 
 // MaxEntries sets an approximate maximum number of entries across the cache.
-// When a shard reaches its quota, new inserts evict one entry using 5-key random
-// sampling (expired entries first, then earliest-expiring, then oldest).
-// Zero or negative disables the limit (default).
+// Each shard gets ceil(n / shards) entries. When a shard is full, new inserts
+// sample up to 5 entries (expired first, then earliest-expiring, then oldest
+// version). Zero or negative disables the limit (default).
 func (b Builder[K, V]) MaxEntries(n int) Builder[K, V] {
 	b.cfg.maxEntries = n
 	return b
@@ -125,18 +125,24 @@ func (b Builder[K, V]) DefaultTTL(d time.Duration) Builder[K, V] {
 }
 
 // OnEvict registers a callback invoked with (key, value, reason) outside shard
-// locks (safe to call back into Cache) at most once per stored entry on
-// expiration, capacity eviction, deletion, replacement, or Close.
+// locks (safe to re-enter Cache, except never call Cache.Close on the same
+// cache from inside OnEvict) at most once per stored entry on expiration,
+// capacity eviction, deletion, replacement, or Close.
 //
 // Use Cache.Take to atomically remove and reclaim ownership of a live entry
 // without triggering OnEvict. Plain caches without OnEvict skip all eviction
 // tracking and incur zero callback overhead.
 //
-// WARNING: Do NOT perform synchronous slow or blocking operations (such as
-// network I/O, RPC calls, database writes, or disk flushes) inside fn, as they
-// will stall callers or delay the <= 5ms expiration scheduler. Spawn a separate
-// goroutine / push to an async queue for slow work, or configure EvictWorkers
-// for burst expirations.
+// Timer callbacks run on the background expiration goroutine or the optional
+// EvictWorkers pool and isolate panics per entry so one failing callback cannot
+// halt expiration or Close; panics from ordinary mutations (Set, SetNX, Touch,
+// Delete, Clear, Take) propagate to the caller.
+//
+// WARNING: Keep callbacks short—do NOT perform synchronous slow or blocking
+// operations (network I/O, RPC calls, database writes, disk flushes) inside fn,
+// as they will stall callers or delay the expiration scheduler. Spawn a
+// separate goroutine / push to an async queue for slow work, or configure
+// EvictWorkers for burst expirations.
 func (b Builder[K, V]) OnEvict(fn func(key K, value V, reason EvictReason)) Builder[K, V] {
 	b.onEvict = fn
 	return b
@@ -147,9 +153,8 @@ func (b Builder[K, V]) OnEvict(fn func(key K, value V, reason EvictReason)) Buil
 // OnEvict is nil). Default is 0, which runs OnEvict synchronously outside shard
 // locks on the expiration goroutine.
 //
-// Enable this option (e.g. EvictWorkers(runtime.GOMAXPROCS(0))) when large
-// batches of entries may expire simultaneously so callbacks do not stall the
-// <= 5ms expiration scheduler.
+// A full worker queue backpressures the expiration goroutine until a worker
+// accepts another batch, and callbacks may complete out of order.
 func (b Builder[K, V]) EvictWorkers(n int) Builder[K, V] {
 	b.cfg.evictWorkers = n
 	return b

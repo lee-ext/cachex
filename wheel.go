@@ -319,6 +319,10 @@ func (w *timeWheel[K]) drainSlot(idx int, onItem func(key K, version uint64) (in
 	if len(slot) == 0 {
 		return false
 	}
+	// Main 1s slots sit idle for an entire wheel revolution (default 1h);
+	// release their backing arrays immediately upon drain while keeping small
+	// buffer reuse for high-frequency 5ms sub-slots.
+	w.slots[idx] = nil
 	didWork := false
 	for _, item := range slot {
 		expireAt, outcome := onItem(item.key, item.version)
@@ -330,12 +334,6 @@ func (w *timeWheel[K]) drainSlot(idx int, onItem func(key K, version uint64) (in
 			w.addSub(subIdx, item.key, item.version)
 			didWork = true
 		}
-	}
-	clear(slot)
-	if cap(slot) > slotShrinkCapThreshold {
-		w.slots[idx] = nil
-	} else {
-		w.slots[idx] = slot[:0]
 	}
 	return didWork
 }
@@ -455,16 +453,7 @@ func (w *timeWheel[K]) shrinkOverflowIfEmpty() {
 }
 
 func (w *timeWheel[K]) reset(now int64) {
-	for i, slot := range w.slots {
-		if len(slot) > 0 {
-			clear(slot)
-			if cap(slot) > slotShrinkCapThreshold {
-				w.slots[i] = nil
-			} else {
-				w.slots[i] = slot[:0]
-			}
-		}
-	}
+	w.slots = nil
 	for wordIdx, word := range w.subMask {
 		for word != 0 {
 			tz := bits.TrailingZeros64(word)

@@ -14,16 +14,16 @@
 
 ## Architecture & Design
 
-- **Sharded `sync.RWMutex` + 128B Cache-Line Padding**: Keys are partitioned across power-of-two shards using `hash/maphash.Comparable` (supporting any `K comparable` with hardware-accelerated hashing and zero third-party dependencies), with 128-byte padding per shard to prevent false sharing on both x86-64 (64B) and Apple Silicon (128B). Reads acquire only `RLock`—even single hot keys scale across all CPU cores without write-lock upgrades.
-- **Single Adaptive Expiration Driver (Zero Tick Configuration, <= 5ms Precision)**: Only one lightweight background goroutine drives all shards on a fixed 1-second wheel tick (`m = 1000ms`), waking early on the exact occupied 5ms sub-wheel slot (`bits.TrailingZeros64` in O(1)) so callers never configure a scan interval while keeping expiration error within `<= 5ms`.
-- **Zero In-Lock Sorting (3-Tier Architecture)**:
-  - **5ms `subSlots` bitset wheel (`[0, 1s)`)**: 201 x 5ms slots + `[4]uint64` occupancy bitset give O(1) insert, O(1) next-wakeup lookup, same-5ms-slot overwrite dedup, and **zero sorting** under sub-second bursts.
-  - **Fixed 1s `slots` (`[1s, 1h)`)**: Medium-term TTLs land directly in O(1) floor-indexed wheel slots. High-frequency overwrites within the same 1s bucket reuse the slot entry with zero zombie buildup; fractional-second remainders promote seamlessly into `subSlots` in O(1) when their 1s slot arrives.
+- **Sharded `sync.RWMutex` + 128B Cache-Line Isolation**: Keys are partitioned across power-of-two shards using `hash/maphash.Comparable` (supporting any `K comparable` with hardware-accelerated hashing and zero third-party dependencies), with 128-byte cache-line isolation on both each shard and the scheduler wakeup state in `Cache` to prevent false sharing on both x86-64 (64B) and Apple Silicon (128B). Reads acquire only `RLock`—even single hot keys scale across all CPU cores without write-lock upgrades.
+- **Single Adaptive Expiration Driver (Zero Tick Configuration)**: Only one lightweight background goroutine drives all shards on a fixed 1-second wheel tick (`m = 1000ms`), skipping write locks on `NoTTL`-only shards and waking early on the exact occupied 5ms sub-wheel slot (`bits.TrailingZeros64` in O(1) + Dekker wakeup protocol). Actual callback latency depends on OS scheduling, lock contention, and callback load.
+- **Zero In-Lock Sorting (3-Tier Lazy Architecture)**:
+  - **5ms `subSlots` bitset wheel (`[0, 1s)`)**: Lazily allocated 201 x 5ms slots + `[4]uint64` occupancy bitset give O(1) insert, O(1) next-wakeup lookup, same-5ms-slot overwrite dedup, small buffer reuse, and **zero sorting** under sub-second bursts.
+  - **Fixed 1s `slots` (`[1s, 1h)`)**: Lazily allocated O(1) floor-indexed wheel slots that release each drained slot's backing slice immediately (and free the slot array on `Clear()` / `Close()`). High-frequency overwrites within the same 1s bucket reuse the slot entry with zero zombie buildup; fractional-second remainders promote seamlessly into `subSlots` in O(1) when their 1s slot arrives.
   - **Off-lock pre-sorted `overflow` (`> 1h`)**: Long TTLs append in O(1) and are detached during idle ticks, **sorted completely outside the shard lock** (zero read/write lock contention), and merged back before wheel revolution with `epochGen` staleness protection.
   - Versioned entries (`version uint64`) eliminate O(N) removal scans on overwrite/delete, with automatic zombie compaction and lazy expiration on `Get`.
-- **Monotonic Clock**: Expiration timestamps are stored as `int64` millisecond offsets from an epoch (`time.Since(epoch).Milliseconds()`), avoiding `time.Time` pointer/GC overhead and NTP clock jumps.
-- **Optional Bounded Capacity**: `.MaxEntries(n)` uses Redis-style 5-key random sampling eviction (expired first, then earliest-expiring, then oldest) with zero extra memory overhead.
-- **Unified Resource Cleanup (`.OnEvict`) & `Take`**: Configure `.OnEvict(fn)` on `Builder[K, V]` to receive `(key, value, reason)` outside shard locks (exactly once per entry, with an optional bounded batch worker pool via `.EvictWorkers(n)`). Use `Take(key)` to atomically remove and reclaim ownership without triggering `OnEvict`. Plain caches without `.OnEvict` skip all eviction tracking.
+- **Monotonic Clock**: Expiration timestamps are stored as `int64` millisecond offsets from an epoch (`time.Since(epoch).Milliseconds()`), avoiding `time.Time` pointer/GC overhead and NTP clock jumps. Timed writes and renewals read the clock under the shard write lock so lock-wait time does not consume short TTLs, while `NoTTL` writes defer clock reads unless needed. `Take` and `Delete` check deadlines before overflow compaction.
+- **Optional Bounded Capacity**: `.MaxEntries(n)` gives each shard a quota of `ceil(n / shards)` and samples up to 5 entries (expired first, then earliest-expiring, then oldest version) with zero extra memory overhead.
+- **Unified Resource Cleanup (`.OnEvict`) & `Take`**: Configure `.OnEvict(fn)` on `Builder[K, V]` to receive `(key, value, reason)` outside shard locks (at most once per entry, with per-entry panic isolation for background timer and `Close()` callbacks, and an optional bounded batch worker pool via `.EvictWorkers(n)`—a full queue backpressures the scheduler and workers may complete callbacks out of order). Use `Take(key)` to atomically remove and reclaim ownership without triggering `OnEvict`. Plain caches without `.OnEvict` skip all eviction tracking.
 
 ## Install
 
@@ -101,7 +101,7 @@ tasks.TouchWithTTL("ack:msg-1001", 10*time.Second)
 tasks.Take("ack:msg-1001")
 ```
 
-> **Warning**: Avoid synchronous slow or blocking operations (network I/O, RPC, DB writes) inside `OnEvict` — spawn a separate goroutine or push to an async queue for slow work, and enable `.EvictWorkers(n)` when thousands of tasks may expire simultaneously.
+> **Warning**: Keep `OnEvict` short and **never call `Close()` on the same `Cache` from inside `OnEvict`**. Avoid synchronous slow or blocking operations (network I/O, RPC, DB writes) inside `OnEvict` — spawn a separate goroutine or push to an async queue for slow work, and enable `.EvictWorkers(n)` when thousands of tasks may expire simultaneously.
 
 ## Benchmarks
 
