@@ -9,21 +9,29 @@ import (
 	"time"
 )
 
-// Cache is a concurrent, sharded in-memory TTL cache backed by per-shard
-// sync.RWMutex, a fixed 1-second time wheel paired with a 5ms bitset sub-wheel
-// (<= 5ms precision), and an off-lock pre-sorted overflow slice.
-// Cache accepts any value type V without invoking eviction callbacks.
-// For values that implement Evictable and need cleanup callbacks, use EvictCache.
+// Cache is a concurrent, sharded in-memory TTL cache and keyed delayed-task
+// wheel backed by per-shard sync.RWMutex, a fixed 1-second time wheel paired
+// with a 5ms bitset sub-wheel (<= 5ms precision, zero in-lock sorting), and an
+// off-lock pre-sorted overflow slice.
+//
+// Configure Builder.OnEvict to handle evicted entries (or run keyed delayed
+// tasks with Cache[K, struct{}] or Cache[K, Payload]). Plain caches without
+// OnEvict skip all eviction tracking.
 //
 // Always call Close when done to stop background goroutines.
 type Cache[K comparable, V any] struct {
+	// Read-only (or write-once) hot fields accessed by every Get/Set.
 	seed          maphash.Seed
 	shards        []shard[K, V]
 	mask          uint64
-	epoch         time.Time
+	closed        atomic.Bool
 	defaultTTL    time.Duration
 	hasDefaultTTL bool
+	epoch         time.Time
 	onEvict       func(K, V, EvictReason)
+
+	// Isolate mutated scheduler state from hot read-only fields across 64B/128B cache lines.
+	_ [128]byte
 
 	nextWakeupMs atomic.Int64
 	wakeCh       chan struct{}
@@ -31,36 +39,19 @@ type Cache[K comparable, V any] struct {
 	evictCh  chan []evictedEntry[K, V]
 	workerWG sync.WaitGroup
 
-	closed    atomic.Bool
 	closeOnce sync.Once
 	stopCh    chan struct{}
 	wg        sync.WaitGroup
 }
 
-// EvictCache is a Cache whose values implement Evictable[K].
-// V.OnEvict(key, reason) is invoked outside shard locks (exactly once per entry)
-// on expiration, capacity eviction, deletion, replacement, or Close.
-// Use Take to remove an entry and transfer ownership without invoking OnEvict.
-type EvictCache[K comparable, V Evictable[K]] struct {
-	*Cache[K, V]
+// New creates and starts a new Cache with default settings.
+// Equivalent to NewBuilder[K, V]().Build().
+func New[K comparable, V any]() *Cache[K, V] {
+	return NewBuilder[K, V]().Build()
 }
 
-// New creates and starts a new Cache for any value type V.
-func New[K comparable, V any](options ...Option) *Cache[K, V] {
-	return newCache[K, V](nil, options)
-}
-
-// NewEvict creates and starts a new EvictCache whose values implement Evictable[K].
-func NewEvict[K comparable, V Evictable[K]](options ...Option) *EvictCache[K, V] {
-	return &EvictCache[K, V]{
-		Cache: newCache[K, V](func(key K, value V, reason EvictReason) {
-			value.OnEvict(key, reason)
-		}, options),
-	}
-}
-
-func newCache[K comparable, V any](onEvict func(K, V, EvictReason), options []Option) *Cache[K, V] {
-	cfg := buildConfig(options)
+func newCache[K comparable, V any](rawCfg config, onEvict func(K, V, EvictReason)) *Cache[K, V] {
+	cfg := rawCfg.normalize()
 	epoch := time.Now()
 	maxPerShard := 0
 	if cfg.maxEntries > 0 {
@@ -150,15 +141,28 @@ func (c *Cache[K, V]) tickLoop() {
 
 		earliest := nextWheelMs
 		for i := range c.shards {
+			if c.closed.Load() {
+				return
+			}
 			s := &c.shards[i]
 			if wheelDue {
-				evictBuf = s.onWheelTick(now, evictBuf, c.dispatchEvicted)
+				if s.hasTimed.Load() {
+					evictBuf = s.onWheelTick(now, evictBuf, c.dispatchEvicted)
+				}
 			} else if ne := s.nextEarlyMs.Load(); ne > 0 && ne <= now {
 				evictBuf = s.onEarlyTick(now, evictBuf, c.dispatchEvicted)
 			}
 			if ne := s.nextEarlyMs.Load(); ne > 0 && ne < earliest {
 				earliest = ne
 			}
+		}
+
+		// Drain any stale wakeup signal BEFORE publishing nextWakeupMs and
+		// running the Dekker re-scan so concurrent Sets afterwards are never missed
+		// and earlier Sets do not cause a redundant wakeup.
+		select {
+		case <-c.wakeCh:
+		default:
 		}
 
 		// Publish earliest wakeup target, then re-scan shards' nextEarlyMs
@@ -200,12 +204,12 @@ func (c *Cache[K, V]) shardFor(key K) *shard[K, V] {
 
 func (c *Cache[K, V]) requireDefaultTTL() {
 	if !c.hasDefaultTTL {
-		panic("cachex: default TTL not configured; use WithDefaultTTL or *WithTTL")
+		panic("cachex: default TTL not configured; use Builder.DefaultTTL or *WithTTL")
 	}
 }
 
 // Set stores key with value using the cache's default TTL.
-// It panics if WithDefaultTTL was not configured.
+// It panics if Builder.DefaultTTL was not configured.
 func (c *Cache[K, V]) Set(key K, value V) {
 	c.requireDefaultTTL()
 	c.SetWithTTL(key, value, c.defaultTTL)
@@ -226,7 +230,7 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
 
 // SetNX stores key with value using the cache's default TTL only if key is not
 // currently present (or has already expired). It reports whether the value was stored.
-// It panics if WithDefaultTTL was not configured.
+// It panics if Builder.DefaultTTL was not configured.
 func (c *Cache[K, V]) SetNX(key K, value V) bool {
 	c.requireDefaultTTL()
 	return c.SetNXWithTTL(key, value, c.defaultTTL)
@@ -250,7 +254,7 @@ func (c *Cache[K, V]) SetNXWithTTL(key K, value V, ttl time.Duration) bool {
 
 // Touch renews the expiration of an existing live key using the cache's default TTL
 // without replacing its value. It reports whether the key existed.
-// It panics if WithDefaultTTL was not configured.
+// It panics if Builder.DefaultTTL was not configured.
 func (c *Cache[K, V]) Touch(key K) bool {
 	c.requireDefaultTTL()
 	return c.TouchWithTTL(key, c.defaultTTL)
@@ -291,14 +295,16 @@ func (c *Cache[K, V]) GetWithTTL(key K) (V, time.Duration, bool) {
 
 // Has reports whether key is currently present and not expired.
 func (c *Cache[K, V]) Has(key K) bool {
-	_, ok := c.Get(key)
-	return ok
+	if c.closed.Load() {
+		return false
+	}
+	return c.shardFor(key).has(key)
 }
 
 // Take atomically removes and returns the live value for key without invoking
-// Evictable.OnEvict, transferring ownership back to the caller.
+// OnEvict, transferring ownership back to the caller.
 // If key is absent or already expired, it returns (zero, false) and notifies
-// OnEvict(EvictExpired) if a lazily expired Evictable entry was removed.
+// OnEvict(key, value, EvictExpired) if a lazily expired entry was removed.
 func (c *Cache[K, V]) Take(key K) (V, bool) {
 	var zero V
 	if c.closed.Load() {
@@ -356,9 +362,10 @@ func (c *Cache[K, V]) All() iter.Seq2[K, V] {
 }
 
 // Close stops the background expiration goroutine, waits for any in-flight
-// eviction workers to complete, and clears all shards. For EvictCache, remaining
-// entries are drained and notified with EvictClosed (or EvictExpired if already
-// past their TTL). Calling Close more than once is safe and idempotent.
+// eviction workers to complete, and clears all shards. If OnEvict was
+// configured, remaining entries are drained and notified with EvictClosed
+// (or EvictExpired if already past their TTL).
+// Calling Close more than once is safe and idempotent.
 func (c *Cache[K, V]) Close() {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)

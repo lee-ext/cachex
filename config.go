@@ -20,15 +20,13 @@ const (
 
 type config struct {
 	shards        int
+	shardsSet     bool
 	wheelSize     int
 	maxEntries    int
 	defaultTTL    time.Duration
 	hasDefaultTTL bool
 	evictWorkers  int
 }
-
-// Option configures a Cache or EvictCache.
-type Option func(*config)
 
 func defaultConfig() config {
 	return config{
@@ -37,27 +35,25 @@ func defaultConfig() config {
 	}
 }
 
-func buildConfig(options []Option) config {
-	cfg := defaultConfig()
-	for _, option := range options {
-		if option != nil {
-			option(&cfg)
-		}
+func (c config) normalize() config {
+	if !c.shardsSet {
+		c.shards = defaultShards
+	} else {
+		c.shards = normalizeShards(c.shards)
 	}
-	cfg.shards = normalizeShards(cfg.shards)
-	if cfg.wheelSize <= 0 {
-		cfg.wheelSize = defaultWheelSize
+	if c.wheelSize <= 0 {
+		c.wheelSize = defaultWheelSize
 	}
-	if cfg.maxEntries < 0 {
-		cfg.maxEntries = 0
+	if c.maxEntries < 0 {
+		c.maxEntries = 0
 	}
-	if cfg.evictWorkers < 0 {
-		cfg.evictWorkers = 0
+	if c.evictWorkers < 0 {
+		c.evictWorkers = 0
 	}
-	if cfg.hasDefaultTTL && cfg.defaultTTL != NoTTL && cfg.defaultTTL <= 0 {
+	if c.hasDefaultTTL && c.defaultTTL != NoTTL && c.defaultTTL <= 0 {
 		panic("cachex: invalid default TTL; must be > 0 or NoTTL")
 	}
-	return cfg
+	return c
 }
 
 func normalizeShards(n int) int {
@@ -75,54 +71,92 @@ func normalizeShards(n int) int {
 	return p
 }
 
-// WithShards sets the number of cache shards.
-// Values are rounded up to a power of two (clamped to [1, 1024]). Default is 32.
-func WithShards(n int) Option {
-	return func(c *config) {
-		c.shards = n
-	}
+// Builder configures and constructs a Cache[K, V].
+// Each setter returns an updated copy so builders can be reused safely.
+type Builder[K comparable, V any] struct {
+	cfg     config
+	onEvict func(K, V, EvictReason)
 }
 
-// WithWheelSize sets the number of 1-second slots in each shard's time wheel.
-// Entries expiring beyond wheelSize seconds are stored in the overflow
-// lazily-sorted slice. Default is 3600 (1 hour).
-func WithWheelSize(slots int) Option {
-	return func(c *config) {
-		c.wheelSize = slots
-	}
+// NewBuilder creates a Builder with default settings:
+//   - Shards: 32
+//   - WheelSize: 3600 (1 hour at fixed 1s tick, paired with a 5ms bitset sub-wheel)
+//   - MaxEntries: 0 (unbounded)
+//   - DefaultTTL: unset
+//   - OnEvict: nil
+//   - EvictWorkers: 0 (synchronous lock-free eviction callbacks)
+func NewBuilder[K comparable, V any]() Builder[K, V] {
+	return Builder[K, V]{cfg: defaultConfig()}
 }
 
-// WithMaxEntries sets an approximate maximum number of entries across the cache.
+// Shards sets the number of cache shards.
+// Values are rounded up to a power of two and clamped to [1, 1024]. Default is 32.
+func (b Builder[K, V]) Shards(n int) Builder[K, V] {
+	b.cfg.shards = n
+	b.cfg.shardsSet = true
+	return b
+}
+
+// WheelSize sets the number of 1-second slots in each shard's time wheel.
+// Entries expiring beyond slots seconds are stored in the overflow lazily-sorted
+// slice (pre-sorted off-lock during idle ticks). Default is 3600 (1 hour).
+func (b Builder[K, V]) WheelSize(slots int) Builder[K, V] {
+	b.cfg.wheelSize = slots
+	return b
+}
+
+// MaxEntries sets an approximate maximum number of entries across the cache.
 // When a shard reaches its quota, new inserts evict one entry using 5-key random
 // sampling (expired entries first, then earliest-expiring, then oldest).
 // Zero or negative disables the limit (default).
-func WithMaxEntries(n int) Option {
-	return func(c *config) {
-		c.maxEntries = n
-	}
+func (b Builder[K, V]) MaxEntries(n int) Builder[K, V] {
+	b.cfg.maxEntries = n
+	return b
 }
 
-// WithDefaultTTL sets the default TTL used by Set, SetNX, and Touch when no
+// DefaultTTL sets the default TTL used by Set, SetNX, and Touch when no
 // explicit TTL is provided. Pass a positive duration or NoTTL (-1).
-// Passing 0 or any other non-positive duration panics in New/NewEvict.
-// If WithDefaultTTL is not configured, calling Set, SetNX, or Touch panics.
-func WithDefaultTTL(d time.Duration) Option {
-	return func(c *config) {
-		c.defaultTTL = d
-		c.hasDefaultTTL = true
-	}
+// Passing 0 or any other non-positive duration panics in Build.
+// If DefaultTTL is not configured, calling Set, SetNX, or Touch panics.
+func (b Builder[K, V]) DefaultTTL(d time.Duration) Builder[K, V] {
+	b.cfg.defaultTTL = d
+	b.cfg.hasDefaultTTL = true
+	return b
 }
 
-// WithEvictWorkers configures a bounded pool of n background worker goroutines
-// to execute EvictCache expiration callbacks concurrently in batches (ignored
-// by plain Cache). Default is 0, which executes OnEvict synchronously outside
-// shard locks on the expiration goroutine.
+// OnEvict registers a callback invoked with (key, value, reason) outside shard
+// locks (safe to call back into Cache) at most once per stored entry on
+// expiration, capacity eviction, deletion, replacement, or Close.
 //
-// Enable this option (e.g. WithEvictWorkers(runtime.GOMAXPROCS(0))) when large
+// Use Cache.Take to atomically remove and reclaim ownership of a live entry
+// without triggering OnEvict. Plain caches without OnEvict skip all eviction
+// tracking and incur zero callback overhead.
+//
+// WARNING: Do NOT perform synchronous slow or blocking operations (such as
+// network I/O, RPC calls, database writes, or disk flushes) inside fn, as they
+// will stall callers or delay the <= 5ms expiration scheduler. Spawn a separate
+// goroutine / push to an async queue for slow work, or configure EvictWorkers
+// for burst expirations.
+func (b Builder[K, V]) OnEvict(fn func(key K, value V, reason EvictReason)) Builder[K, V] {
+	b.onEvict = fn
+	return b
+}
+
+// EvictWorkers configures a bounded pool of n background worker goroutines to
+// execute expiration OnEvict callbacks concurrently in batches (ignored if
+// OnEvict is nil). Default is 0, which runs OnEvict synchronously outside shard
+// locks on the expiration goroutine.
+//
+// Enable this option (e.g. EvictWorkers(runtime.GOMAXPROCS(0))) when large
 // batches of entries may expire simultaneously so callbacks do not stall the
 // <= 5ms expiration scheduler.
-func WithEvictWorkers(n int) Option {
-	return func(c *config) {
-		c.evictWorkers = n
-	}
+func (b Builder[K, V]) EvictWorkers(n int) Builder[K, V] {
+	b.cfg.evictWorkers = n
+	return b
+}
+
+// Build creates and starts the Cache with its single adaptive background
+// expiration goroutine (and optional eviction worker pool).
+func (b Builder[K, V]) Build() *Cache[K, V] {
+	return newCache[K, V](b.cfg, b.onEvict)
 }
