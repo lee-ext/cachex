@@ -126,7 +126,7 @@ func (c *Cache[K, V]) notifyEarly(fireMs int64) {
 }
 
 func (c *Cache[K, V]) tickLoop() {
-	nextWheelMs := nowMs(c.epoch) + fixedTickMs
+	nextWheelMs := int64(fixedTickMs)
 	timer := time.NewTimer(fixedTick)
 	defer timer.Stop()
 

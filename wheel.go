@@ -54,7 +54,7 @@ type expireItem[K comparable] struct {
 type timeWheel[K comparable] struct {
 	slots                [][]wheelItem[K] // lazily allocated on first tierWheel insert
 	wheelSize            int
-	subSlots             [subWheelSlots][]wheelItem[K]
+	subSlots             [][]wheelItem[K] // lazily allocated on first sub-second entry
 	subMask              [4]uint64
 	tickMs               int64
 	startMs              int64
@@ -77,6 +77,12 @@ func newTimeWheel[K comparable](wheelSize int, tickMs, startMs int64) timeWheel[
 func (w *timeWheel[K]) ensureSlots() {
 	if w.slots == nil {
 		w.slots = make([][]wheelItem[K], w.wheelSize)
+	}
+}
+
+func (w *timeWheel[K]) ensureSubSlots() {
+	if w.subSlots == nil {
+		w.subSlots = make([][]wheelItem[K], subWheelSlots)
 	}
 }
 
@@ -168,6 +174,7 @@ func (w *timeWheel[K]) addClassified(key K, version uint64, expireAt, bucket int
 }
 
 func (w *timeWheel[K]) addSub(subIdx int, key K, version uint64) {
+	w.ensureSubSlots()
 	w.subSlots[subIdx] = append(w.subSlots[subIdx], wheelItem[K]{key: key, version: version})
 	w.setSubBit(subIdx)
 }

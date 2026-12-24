@@ -1035,12 +1035,12 @@ func TestLazyWheelSlotsAndPhaseLock(t *testing.T) {
 
 		s := &c.shards[0]
 
-		// 1. Pure NoTTL cache: slots stay nil and hasTimed stays false.
+		// 1. Pure NoTTL cache: slots and subSlots stay nil and hasTimed stays false.
 		c.SetWithTTL("forever", 1, NoTTL)
 		s.mu.RLock()
-		if s.wheel.slots != nil || s.hasTimed.Load() {
+		if s.wheel.slots != nil || s.wheel.subSlots != nil || s.hasTimed.Load() {
 			s.mu.RUnlock()
-			t.Fatal("expected slots=nil and hasTimed=false for NoTTL-only shard")
+			t.Fatal("expected slots=nil, subSlots=nil, and hasTimed=false for NoTTL-only shard")
 		}
 		s.mu.RUnlock()
 
@@ -1052,9 +1052,9 @@ func TestLazyWheelSlotsAndPhaseLock(t *testing.T) {
 
 		c.SetWithTTL("mid-second", 2, 1200*time.Millisecond)
 		s.mu.RLock()
-		if len(s.wheel.slots) != 5 || !s.hasTimed.Load() {
+		if len(s.wheel.slots) != 5 || s.wheel.subSlots != nil || !s.hasTimed.Load() {
 			s.mu.RUnlock()
-			t.Fatalf("expected lazy slots len=5 and hasTimed=true, got len=%d hasTimed=%v", len(s.wheel.slots), s.hasTimed.Load())
+			t.Fatalf("expected lazy slots len=5, subSlots=nil, hasTimed=true; got slots=%d subSlots=%v hasTimed=%v", len(s.wheel.slots), s.wheel.subSlots != nil, s.hasTimed.Load())
 		}
 		s.mu.RUnlock()
 
@@ -1066,6 +1066,12 @@ func TestLazyWheelSlotsAndPhaseLock(t *testing.T) {
 		if got := expiredAt.Load(); got < 3700 || got > 3705 {
 			t.Fatalf("mid-second expired at %dms, want within [3700, 3705]ms", got)
 		}
+		s.mu.RLock()
+		if len(s.wheel.subSlots) != subWheelSlots {
+			s.mu.RUnlock()
+			t.Fatalf("expected subSlots len=%d after 1s->sub promotion, got %d", subWheelSlots, len(s.wheel.subSlots))
+		}
+		s.mu.RUnlock()
 
 		// 2. After Clear at a mid-second offset, sub-second-only and overflow-only
 		// workloads must also stay accurate (and overflow->slots promotion works).
@@ -1087,13 +1093,13 @@ func TestLazySlotsOverflowPromotion(t *testing.T) {
 		c := NewBuilder[string, int]().Shards(1).WheelSize(4).Build()
 		defer c.Close()
 
-		// Insert only an overflow entry (> 4s): slots should remain nil until promotion.
+		// Insert only an overflow entry (> 4s): slots and subSlots remain nil until promotion.
 		c.SetWithTTL("far", 1, 7*time.Second)
 		s := &c.shards[0]
 		s.mu.RLock()
-		if s.wheel.slots != nil {
+		if s.wheel.slots != nil || s.wheel.subSlots != nil {
 			s.mu.RUnlock()
-			t.Fatal("expected slots to stay nil when only overflow entries exist")
+			t.Fatal("expected slots and subSlots to stay nil when only overflow entries exist")
 		}
 		s.mu.RUnlock()
 
@@ -1156,9 +1162,25 @@ func TestNoTTLOverwriteAndSetNXLazyClock(t *testing.T) {
 		synctest.Wait()
 		s.set("exp2", 40, NoTTL)
 
+		// Touch with NoTTL and 0 on lazily expired entries must report false and fire EvictExpired.
+		s.set("exp3", 50, time.Second)
+		s.set("exp4", 60, time.Second)
+		time.Sleep(1100 * time.Millisecond)
+		synctest.Wait()
+		if ok, _ := s.touch("exp3", NoTTL); ok {
+			t.Fatal("expected touch(NoTTL) on lazily expired entry to return false")
+		}
+		if ok, _ := s.touch("exp4", 0); ok {
+			t.Fatal("expected touch(0) on lazily expired entry to return false")
+		}
+		// Touch with 0 on a live NoTTL entry must delete it and fire EvictDeleted.
+		if ok, _ := s.touch("exp2", 0); !ok {
+			t.Fatal("expected touch(0) on live NoTTL entry to return true")
+		}
+
 		mu.Lock()
 		defer mu.Unlock()
-		want := []EvictReason{EvictReplaced, EvictExpired, EvictExpired}
+		want := []EvictReason{EvictReplaced, EvictExpired, EvictExpired, EvictExpired, EvictExpired, EvictDeleted}
 		if len(reasons) != len(want) {
 			t.Fatalf("reasons = %v, want %v", reasons, want)
 		}

@@ -48,7 +48,7 @@ func (s *shard[K, V]) init(epoch time.Time, cfg config, maxEntries int, onEvict 
 	s.maxEntries = maxEntries
 	s.onEvict = onEvict
 	s.items = make(map[K]entry[V])
-	s.wheel = newTimeWheel[K](cfg.wheelSize, fixedTickMs, nowMs(epoch))
+	s.wheel = newTimeWheel[K](cfg.wheelSize, fixedTickMs, 0)
 }
 
 func nowMs(epoch time.Time) int64 {
@@ -183,7 +183,11 @@ func (s *shard[K, V]) setNX(key K, value V, ttl time.Duration) (stored bool, ear
 }
 
 func (s *shard[K, V]) touch(key K, ttl time.Duration) (ok bool, earlyMs int64) {
-	now := nowMs(s.epoch)
+	var now int64
+	hasFiniteTTL := ttl > 0
+	if hasFiniteTTL {
+		now = nowMs(s.epoch)
+	}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -194,13 +198,18 @@ func (s *shard[K, V]) touch(key K, ttl time.Duration) (ok bool, earlyMs int64) {
 		s.mu.Unlock()
 		return false, 0
 	}
-	if existing.expireAt > 0 && now >= existing.expireAt {
-		delete(s.items, key)
-		s.mu.Unlock()
-		if s.onEvict != nil {
-			s.onEvict(key, existing.value, EvictExpired)
+	if existing.expireAt > 0 {
+		if !hasFiniteTTL {
+			now = nowMs(s.epoch)
 		}
-		return false, 0
+		if now >= existing.expireAt {
+			delete(s.items, key)
+			s.mu.Unlock()
+			if s.onEvict != nil {
+				s.onEvict(key, existing.value, EvictExpired)
+			}
+			return false, 0
+		}
 	}
 	if isExpiredTTL(ttl) {
 		delete(s.items, key)
