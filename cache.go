@@ -69,8 +69,9 @@ func newCache[K comparable, V any](rawCfg config, onEvict func(K, V, EvictReason
 		wakeCh:        make(chan struct{}, 1),
 		stopCh:        make(chan struct{}),
 	}
+	notifyEarly := c.notifyEarly
 	for i := range c.shards {
-		c.shards[i].init(epoch, cfg, maxPerShard, onEvict)
+		c.shards[i].init(epoch, cfg, maxPerShard, onEvict, notifyEarly)
 	}
 
 	if onEvict != nil && cfg.evictWorkers > 0 {
@@ -223,9 +224,7 @@ func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
 	if c.closed.Load() {
 		return
 	}
-	if _, early := c.shardFor(key).set(key, value, ttl, false); early > 0 {
-		c.notifyEarly(early)
-	}
+	c.shardFor(key).set(key, value, ttl, false)
 }
 
 // SetNX stores key with value using the cache's default TTL only if key is not
@@ -245,11 +244,7 @@ func (c *Cache[K, V]) SetNXWithTTL(key K, value V, ttl time.Duration) bool {
 	if c.closed.Load() {
 		return false
 	}
-	stored, early := c.shardFor(key).set(key, value, ttl, true)
-	if early > 0 {
-		c.notifyEarly(early)
-	}
-	return stored
+	return c.shardFor(key).set(key, value, ttl, true)
 }
 
 // Touch renews the expiration of an existing live key using the cache's default TTL
@@ -268,11 +263,7 @@ func (c *Cache[K, V]) TouchWithTTL(key K, ttl time.Duration) bool {
 	if c.closed.Load() {
 		return false
 	}
-	ok, early := c.shardFor(key).touch(key, ttl)
-	if early > 0 {
-		c.notifyEarly(early)
-	}
-	return ok
+	return c.shardFor(key).touch(key, ttl)
 }
 
 // Get retrieves the value for key. It returns (zero, false) if the key is

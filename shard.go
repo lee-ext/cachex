@@ -34,6 +34,7 @@ type shard[K comparable, V any] struct {
 	epoch       time.Time
 	maxEntries  int
 	onEvict     func(K, V, EvictReason)
+	notifyEarly func(int64)
 	closed      bool
 	items       map[K]entry[V]
 	wheel       timeWheel[K]
@@ -43,10 +44,11 @@ type shard[K comparable, V any] struct {
 	_           [128]byte    // prevent false sharing on both 64B (x86-64) and 128B (Apple Silicon) cache lines
 }
 
-func (s *shard[K, V]) init(epoch time.Time, cfg config, maxEntries int, onEvict func(K, V, EvictReason)) {
+func (s *shard[K, V]) init(epoch time.Time, cfg config, maxEntries int, onEvict func(K, V, EvictReason), notifyEarly func(int64)) {
 	s.epoch = epoch
 	s.maxEntries = maxEntries
 	s.onEvict = onEvict
+	s.notifyEarly = notifyEarly
 	s.items = make(map[K]entry[V])
 	s.wheel = newTimeWheel[K](cfg.wheelSize, fixedTickMs, 0)
 }
@@ -78,16 +80,17 @@ func addTTL(now int64, ttl time.Duration) int64 {
 	return now + d
 }
 
-// set stores (key, value, ttl) and returns whether the entry was stored along
-// with an early fire timestamp (> 0) if the entry tightened this shard's
-// earliest 5ms sub-wheel wakeup. When onlyIfAbsent is true (SetNX), an
-// existing live entry is left untouched.
-func (s *shard[K, V]) set(key K, value V, ttl time.Duration, onlyIfAbsent bool) (stored bool, earlyMs int64) {
+// set stores (key, value, ttl) and reports whether the entry was stored.
+// When onlyIfAbsent is true (SetNX), an existing live entry is left untouched.
+// If the entry tightened this shard's earliest 5ms sub-wheel wakeup,
+// notifyEarly runs immediately after unlocking—before any old-value OnEvict
+// callback—so a slow or panicking callback cannot delay or cancel the wakeup.
+func (s *shard[K, V]) set(key K, value V, ttl time.Duration, onlyIfAbsent bool) bool {
 	if isExpiredTTL(ttl) {
 		if !onlyIfAbsent {
 			s.delete(key)
 		}
-		return false, 0
+		return false
 	}
 	var evictKey K
 	var evictValue V
@@ -97,7 +100,7 @@ func (s *shard[K, V]) set(key K, value V, ttl time.Duration, onlyIfAbsent bool) 
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return false, 0
+		return false
 	}
 	// Read the monotonic clock inside the write lock so lock-wait time does not
 	// eat into short TTLs, while still deferring clock reads on NoTTL writes
@@ -117,7 +120,7 @@ func (s *shard[K, V]) set(key K, value V, ttl time.Duration, onlyIfAbsent bool) 
 		}
 		if onlyIfAbsent && !expired {
 			s.mu.Unlock()
-			return false, 0
+			return false
 		}
 		if s.onEvict != nil {
 			evictKey = key
@@ -135,25 +138,28 @@ func (s *shard[K, V]) set(key K, value V, ttl time.Duration, onlyIfAbsent bool) 
 		}
 		evictKey, evictValue, evictReason, evicted = s.evictOneLocked(now)
 	}
-	earlyMs = s.putLocked(key, value, ttl, now, existing, exists)
+	earlyMs := s.putLocked(key, value, ttl, now, existing, exists)
 	s.mu.Unlock()
 
+	if earlyMs > 0 && s.notifyEarly != nil {
+		s.notifyEarly(earlyMs)
+	}
 	if evicted && s.onEvict != nil {
 		s.onEvict(evictKey, evictValue, evictReason)
 	}
-	return true, earlyMs
+	return true
 }
 
-func (s *shard[K, V]) touch(key K, ttl time.Duration) (ok bool, earlyMs int64) {
+func (s *shard[K, V]) touch(key K, ttl time.Duration) bool {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return false, 0
+		return false
 	}
 	existing, exists := s.items[key]
 	if !exists {
 		s.mu.Unlock()
-		return false, 0
+		return false
 	}
 	var now int64
 	hasFiniteTTL := ttl > 0
@@ -178,11 +184,15 @@ func (s *shard[K, V]) touch(key K, ttl time.Duration) (ok bool, earlyMs int64) {
 			}
 			s.onEvict(key, existing.value, reason)
 		}
-		return !expired, 0
+		return !expired
 	}
-	earlyMs = s.putLocked(key, existing.value, ttl, now, existing, true)
+	earlyMs := s.putLocked(key, existing.value, ttl, now, existing, true)
 	s.mu.Unlock()
-	return true, earlyMs
+
+	if earlyMs > 0 && s.notifyEarly != nil {
+		s.notifyEarly(earlyMs)
+	}
+	return true
 }
 
 func (s *shard[K, V]) putLocked(key K, value V, ttl time.Duration, now int64, existing entry[V], exists bool) int64 {

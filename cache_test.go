@@ -3,11 +3,13 @@ package cachex
 import (
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+	"unsafe"
 )
 
 func TestBasicSetGetDeleteClear(t *testing.T) {
@@ -172,7 +174,7 @@ func TestLazyExpirationBeforeTick(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Test shard lazy expiration directly without running the background loop.
 		var s shard[string, string]
-		s.init(time.Now(), defaultConfig(), 0, nil)
+		s.init(time.Now(), defaultConfig(), 0, nil, nil)
 
 		s.set("k", "v", 500*time.Millisecond, false)
 		if v, _, ok := s.get("k"); !ok || v != "v" {
@@ -855,7 +857,7 @@ func TestTakeTransfersOwnershipWithoutOnEvict(t *testing.T) {
 		var s shard[string, *trackedResource]
 		s.init(time.Now(), defaultConfig(), 0, func(k string, v *trackedResource, r EvictReason) {
 			v.record(k, r)
-		})
+		}, nil)
 		expired := &trackedResource{name: "expired"}
 		s.set("exp", expired, time.Second, false)
 		time.Sleep(1100 * time.Millisecond)
@@ -1152,12 +1154,12 @@ func TestNoTTLOverwriteAndSetNXLazyClock(t *testing.T) {
 			mu.Lock()
 			reasons = append(reasons, r)
 			mu.Unlock()
-		})
+		}, nil)
 		s.set("exp", 10, time.Second, false)
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
 
-		if stored, _ := s.set("exp", 20, NoTTL, true); !stored {
+		if !s.set("exp", 20, NoTTL, true) {
 			t.Fatal("expected setNX(NoTTL) on lazily expired entry to succeed")
 		}
 		s.set("exp2", 30, time.Second, false)
@@ -1170,14 +1172,14 @@ func TestNoTTLOverwriteAndSetNXLazyClock(t *testing.T) {
 		s.set("exp4", 60, time.Second, false)
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
-		if ok, _ := s.touch("exp3", NoTTL); ok {
+		if s.touch("exp3", NoTTL) {
 			t.Fatal("expected touch(NoTTL) on lazily expired entry to return false")
 		}
-		if ok, _ := s.touch("exp4", 0); ok {
+		if s.touch("exp4", 0) {
 			t.Fatal("expected touch(0) on lazily expired entry to return false")
 		}
 		// Touch with 0 on a live NoTTL entry must delete it and fire EvictDeleted.
-		if ok, _ := s.touch("exp2", 0); !ok {
+		if !s.touch("exp2", 0) {
 			t.Fatal("expected touch(0) on live NoTTL entry to return true")
 		}
 
@@ -1309,6 +1311,224 @@ func TestOnEvictPanicIsolationTimerWorkersAndClose(t *testing.T) {
 			t.Fatalf("workerOK = %d, want 40", got)
 		}
 	})
+}
+
+func TestNotifyEarlyPruning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var lastNotify int64
+		var s shard[string, int]
+		s.init(time.Now(), defaultConfig(), 0, nil, func(fireMs int64) {
+			lastNotify = fireMs
+		})
+
+		setCapture := func(k string, v int, ttl time.Duration) int64 {
+			lastNotify = 0
+			s.set(k, v, ttl, false)
+			return lastNotify
+		}
+
+		// First sub-second insert sets nextEarlyMs and triggers notifyEarly.
+		first := setCapture("a", 1, 100*time.Millisecond)
+		if first == 0 {
+			t.Fatal("expected first sub-second insert to trigger notifyEarly")
+		}
+
+		// Later or equal sub-second inserts must be pruned.
+		if got := setCapture("b", 2, 200*time.Millisecond); got != 0 {
+			t.Fatalf("expected 200ms insert to be pruned, got notify %d", got)
+		}
+		if got := setCapture("c", 3, 100*time.Millisecond); got != 0 {
+			t.Fatalf("expected equal 100ms insert to be pruned, got notify %d", got)
+		}
+
+		// Strictly earlier insert tightens nextEarlyMs and triggers notifyEarly.
+		tighter := setCapture("d", 4, 20*time.Millisecond)
+		if tighter == 0 || tighter >= first {
+			t.Fatalf("expected tighter notify in (0, %d), got %d", first, tighter)
+		}
+
+		// Subsequent looser insert is pruned again.
+		if got := setCapture("e", 5, 50*time.Millisecond); got != 0 {
+			t.Fatalf("expected 50ms insert to be pruned after 20ms, got notify %d", got)
+		}
+	})
+}
+
+func TestEarlyWakeupRunsBeforeOldValueOnEvict(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var order []string
+		var s shard[string, int]
+		s.init(
+			time.Now(),
+			defaultConfig(),
+			1,
+			func(_ string, _ int, reason EvictReason) {
+				order = append(order, "evict:"+reason.String())
+			},
+			func(_ int64) {
+				order = append(order, "notify")
+			},
+		)
+
+		// 1. Set overwriting NoTTL with 100ms TTL -> notify before EvictReplaced.
+		s.set("k", 1, NoTTL, false)
+		s.set("k", 2, 100*time.Millisecond, false)
+		if !slices.Equal(order, []string{"notify", "evict:replaced"}) {
+			t.Fatalf("overwrite order = %v, want [notify evict:replaced]", order)
+		}
+		order = order[:0]
+
+		// 2. Set triggering capacity eviction with tighter 50ms TTL -> notify before EvictCapacity.
+		s.set("k2", 3, 50*time.Millisecond, false)
+		if !slices.Equal(order, []string{"notify", "evict:capacity"}) {
+			t.Fatalf("capacity order = %v, want [notify evict:capacity]", order)
+		}
+
+		// 3. SetNX triggering capacity eviction on a NoTTL victim with 20ms TTL -> notify before EvictCapacity.
+		s.clear(EvictDeleted)
+		order = order[:0]
+		s.set("k3", 4, NoTTL, false)
+		if !s.set("k4", 5, 20*time.Millisecond, true) {
+			t.Fatal("expected setNX to succeed")
+		}
+		if !slices.Equal(order, []string{"notify", "evict:capacity"}) {
+			t.Fatalf("setNX capacity order = %v, want [notify evict:capacity]", order)
+		}
+	})
+}
+
+func TestSlowOrPanickingReplaceCallbackDoesNotDelayEarlyWakeup(t *testing.T) {
+	// 1. Slow EvictReplaced callback (100ms sleep) must not delay the 20ms expiration wakeup.
+	synctest.Test(t, func(t *testing.T) {
+		type firedEvent struct {
+			key string
+			at  int64
+		}
+		expiredCh := make(chan firedEvent, 4)
+		var c *Cache[string, int]
+		c = NewBuilder[string, int]().
+			Shards(1).
+			EvictWorkers(1).
+			OnEvict(func(key string, _ int, reason EvictReason) {
+				switch reason {
+				case EvictReplaced:
+					time.Sleep(100 * time.Millisecond)
+				case EvictExpired:
+					expiredCh <- firedEvent{key: key, at: nowMs(c.epoch)}
+				}
+			}).
+			Build()
+		defer c.Close()
+
+		c.SetWithTTL("k", 1, NoTTL)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			c.SetWithTTL("k", 2, 20*time.Millisecond)
+		})
+
+		time.Sleep(25 * time.Millisecond)
+		synctest.Wait()
+
+		select {
+		case ev := <-expiredCh:
+			if ev.key != "k" || ev.at < 20 || ev.at > 25 {
+				t.Fatalf("expired event = %+v, want key=k at [20..25]ms", ev)
+			}
+		default:
+			t.Fatal("expected 20ms task to expire by 25ms without waiting for 100ms EvictReplaced callback")
+		}
+
+		time.Sleep(100 * time.Millisecond)
+		wg.Wait()
+	})
+
+	// 2. Panicking EvictReplaced callback (recovered by caller) must not lose the
+	// early wakeup for either the newly inserted 20ms key or a subsequent 50ms key.
+	synctest.Test(t, func(t *testing.T) {
+		type firedEvent struct {
+			key string
+			at  int64
+		}
+		expiredCh := make(chan firedEvent, 4)
+		var c *Cache[string, int]
+		c = NewBuilder[string, int]().
+			Shards(1).
+			EvictWorkers(1).
+			OnEvict(func(key string, _ int, reason EvictReason) {
+				switch reason {
+				case EvictReplaced:
+					panic("replaced callback boom")
+				case EvictExpired:
+					expiredCh <- firedEvent{key: key, at: nowMs(c.epoch)}
+				}
+			}).
+			Build()
+		defer c.Close()
+
+		c.SetWithTTL("k1", 1, NoTTL)
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			c.SetWithTTL("k1", 2, 20*time.Millisecond)
+		}()
+		if !panicked {
+			t.Fatal("expected EvictReplaced panic to propagate to caller")
+		}
+
+		c.SetWithTTL("k2", 3, 50*time.Millisecond)
+
+		time.Sleep(55 * time.Millisecond)
+		synctest.Wait()
+
+		got := make(map[string]int64, 2)
+		for range 2 {
+			select {
+			case ev := <-expiredCh:
+				got[ev.key] = ev.at
+			default:
+				t.Fatalf("expected both k1 (20ms) and k2 (50ms) to expire by 55ms, only got %v", got)
+			}
+		}
+		if got["k1"] < 20 || got["k1"] > 25 {
+			t.Fatalf("k1 expired at %dms, want [20..25]ms", got["k1"])
+		}
+		if got["k2"] < 50 || got["k2"] > 55 {
+			t.Fatalf("k2 expired at %dms, want [50..55]ms", got["k2"])
+		}
+	})
+}
+
+func TestCacheAndShard128BIsolation(t *testing.T) {
+	var c Cache[int, int]
+	wakeOff := unsafe.Offsetof(c.nextWakeupMs)
+	for _, hot := range []struct {
+		name string
+		off  uintptr
+	}{
+		{"seed", unsafe.Offsetof(c.seed)},
+		{"shards", unsafe.Offsetof(c.shards)},
+		{"mask", unsafe.Offsetof(c.mask)},
+		{"closed", unsafe.Offsetof(c.closed)},
+	} {
+		if wakeOff < hot.off+128 {
+			t.Fatalf("Cache.%s (offset %d) within 128B of nextWakeupMs (offset %d)", hot.name, hot.off, wakeOff)
+		}
+	}
+
+	var s shard[int, int]
+	muOff := unsafe.Offsetof(s.mu)
+	earlyOff := unsafe.Offsetof(s.nextEarlyMs)
+	shardSize := unsafe.Sizeof(s)
+	if earlyOff < muOff+128 {
+		t.Fatalf("shard.mu (offset %d) within 128B of shard.nextEarlyMs (offset %d)", muOff, earlyOff)
+	}
+	if shardSize-earlyOff < 128 {
+		t.Fatalf("shard.nextEarlyMs (offset %d) within 128B of next shard (size %d)", earlyOff, shardSize)
+	}
 }
 
 func BenchmarkCacheSet(b *testing.B) {
