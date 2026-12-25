@@ -11,7 +11,7 @@ const (
 	// EvictDeleted indicates the entry was explicitly removed via Delete, Clear,
 	// or a non-positive TTL (other than NoTTL).
 	EvictDeleted
-	// EvictReplaced indicates a live entry was overwritten by Set or SetWithTTL.
+	// EvictReplaced indicates a live entry was overwritten by Set or SetIf.
 	EvictReplaced
 	// EvictClosed indicates a live entry was drained during Cache.Close.
 	EvictClosed

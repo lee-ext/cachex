@@ -208,46 +208,38 @@ func (c *Cache[K, V]) shardFor(key K) *shard[K, V] {
 
 func (c *Cache[K, V]) requireDefaultTTL() {
 	if !c.hasDefaultTTL {
-		panic("cachex: default TTL not configured; use Builder.DefaultTTL or *WithTTL")
+		panic("cachex: default TTL not configured; use Builder.DefaultTTL or Cache.WithTTL")
 	}
+}
+
+// WithTTL returns a lightweight, immutable TTLScope bound to an explicit ttl
+// for subsequent Set, SetIf, Touch, and TouchIf operations.
+// Pass a positive duration, NoTTL (-1), or 0 (immediate expiration).
+// The returned scope is a small value type safe for concurrent reuse.
+func (c *Cache[K, V]) WithTTL(ttl time.Duration) TTLScope[K, V] {
+	return TTLScope[K, V]{cache: c, ttl: ttl}
 }
 
 // Set stores key with value using the cache's default TTL.
 // It panics if Builder.DefaultTTL was not configured.
 func (c *Cache[K, V]) Set(key K, value V) {
 	c.requireDefaultTTL()
-	c.SetWithTTL(key, value, c.defaultTTL)
+	c.WithTTL(c.defaultTTL).Set(key, value)
 }
 
-// SetWithTTL stores key with value and an explicit ttl.
-// Pass NoTTL (-1) for entries that never expire.
-// Passing 0 or any other non-positive ttl treats the entry as immediately
-// expired: it is not stored and any existing entry for key is deleted.
-func (c *Cache[K, V]) SetWithTTL(key K, value V, ttl time.Duration) {
-	if c.closed.Load() {
-		return
-	}
-	c.shardFor(key).set(key, value, ttl, false)
-}
-
-// SetNX stores key with value using the cache's default TTL only if key is not
-// currently present (or has already expired). It reports whether the value was stored.
-// It panics if Builder.DefaultTTL was not configured.
-func (c *Cache[K, V]) SetNX(key K, value V) bool {
+// SetIf atomically evaluates pred(old, exists) under the shard write lock and
+// stores key with value using the default TTL only if pred returns true.
+// Absent or lazily expired entries are passed to pred as (zero, false).
+// For example, insert-if-absent is:
+//
+//	c.SetIf(k, v, func(_ V, exists bool) bool { return !exists })
+//
+// Keep pred short and never call any method on the same Cache inside pred
+// (to avoid write-lock deadlock).
+// It panics if Builder.DefaultTTL was not configured or if pred is nil.
+func (c *Cache[K, V]) SetIf(key K, value V, pred func(old V, exists bool) bool) bool {
 	c.requireDefaultTTL()
-	return c.SetNXWithTTL(key, value, c.defaultTTL)
-}
-
-// SetNXWithTTL stores key with value and an explicit ttl only if key is not
-// currently present (or has already expired). It reports whether the value was stored.
-// Pass NoTTL (-1) for entries that never expire.
-// Passing 0 or any other non-positive ttl treats the entry as immediately
-// expired and does not store it (returns false).
-func (c *Cache[K, V]) SetNXWithTTL(key K, value V, ttl time.Duration) bool {
-	if c.closed.Load() {
-		return false
-	}
-	return c.shardFor(key).set(key, value, ttl, true)
+	return c.WithTTL(c.defaultTTL).SetIf(key, value, pred)
 }
 
 // Touch renews the expiration of an existing live key using the cache's default TTL
@@ -255,18 +247,19 @@ func (c *Cache[K, V]) SetNXWithTTL(key K, value V, ttl time.Duration) bool {
 // It panics if Builder.DefaultTTL was not configured.
 func (c *Cache[K, V]) Touch(key K) bool {
 	c.requireDefaultTTL()
-	return c.TouchWithTTL(key, c.defaultTTL)
+	return c.WithTTL(c.defaultTTL).Touch(key)
 }
 
-// TouchWithTTL updates the TTL of an existing live key without replacing its value.
-// Pass NoTTL (-1) to remove expiration.
-// Passing 0 or any other non-positive ttl expires (deletes) the key immediately.
-// It reports whether the key existed.
-func (c *Cache[K, V]) TouchWithTTL(key K, ttl time.Duration) bool {
-	if c.closed.Load() {
-		return false
-	}
-	return c.shardFor(key).touch(key, ttl)
+// TouchIf atomically evaluates pred(value) for an existing live key under the
+// shard write lock and renews its expiration using the default TTL only if pred
+// returns true. Absent or lazily expired keys return false without calling pred.
+//
+// Keep pred short and never call any method on the same Cache inside pred
+// (to avoid write-lock deadlock).
+// It panics if Builder.DefaultTTL was not configured or if pred is nil.
+func (c *Cache[K, V]) TouchIf(key K, pred func(value V) bool) bool {
+	c.requireDefaultTTL()
+	return c.WithTTL(c.defaultTTL).TouchIf(key, pred)
 }
 
 // Get retrieves the value for key. It returns (zero, false) if the key is
@@ -285,6 +278,46 @@ func (c *Cache[K, V]) GetWithTTL(key K) (V, time.Duration, bool) {
 		return zero, 0, false
 	}
 	return c.shardFor(key).get(key)
+}
+
+// GetWith reads the value for a live key under a shared shard read lock and
+// returns fn(value). It is safe for reading composite values containing maps or
+// slices concurrently with GetMutWith without leaking the shard lock.
+//
+// Keep fn short, do not mutate reference fields inside fn, and never call
+// mutating methods on the same Cache inside fn (to avoid read-to-write lock
+// deadlock). Panics if fn is nil.
+func (c *Cache[K, V]) GetWith[R any](key K, fn func(value V) R) (R, bool) {
+	if fn == nil {
+		panic("cachex: nil callback")
+	}
+	var zero R
+	if c.closed.Load() {
+		return zero, false
+	}
+	return c.shardFor(key).getWith(key, fn)
+}
+
+// GetMutWith updates the value for a live key under an exclusive shard write
+// lock without changing TTL or triggering EvictReplaced. The callback receives
+// the current value, returns the updated value to store back along with a
+// result R, and incurs zero heap allocations.
+//
+// Returns (zero, false) without calling fn if key is absent, lazily expired
+// (which removes the expired entry and fires EvictExpired outside the shard
+// lock), or closed.
+//
+// WARNING: Keep fn short and pure in-memory, and NEVER call any method on the
+// same Cache inside fn (to avoid write-lock deadlock). Panics if fn is nil.
+func (c *Cache[K, V]) GetMutWith[R any](key K, fn func(value V) (V, R)) (R, bool) {
+	if fn == nil {
+		panic("cachex: nil callback")
+	}
+	var zero R
+	if c.closed.Load() {
+		return zero, false
+	}
+	return c.shardFor(key).getMutWith(key, fn)
 }
 
 // Has reports whether key is currently present and not expired.
@@ -374,4 +407,68 @@ func (c *Cache[K, V]) Close() {
 			c.shards[i].close()
 		}
 	})
+}
+
+// TTLScope is a lightweight, immutable, zero-allocation view of a Cache bound
+// to an explicit TTL, created via Cache.WithTTL.
+// It is safe to copy and reuse concurrently across goroutines.
+type TTLScope[K comparable, V any] struct {
+	cache *Cache[K, V]
+	ttl   time.Duration
+}
+
+// Set stores key with value using this scope's TTL.
+// Passing 0 or any other non-positive TTL (other than NoTTL) treats the entry
+// as immediately expired: it is not stored and any existing entry is deleted.
+func (s TTLScope[K, V]) Set(key K, value V) {
+	if s.cache == nil || s.cache.closed.Load() {
+		return
+	}
+	s.cache.shardFor(key).set(key, value, s.ttl)
+}
+
+// SetIf atomically evaluates pred(old, exists) under the shard write lock and
+// stores key with value using this scope's TTL only if pred returns true.
+// Absent or lazily expired entries are passed to pred as (zero, false).
+// Passing 0 or another non-positive TTL (other than NoTTL) returns false
+// without calling pred or mutating the cache.
+//
+// Keep pred short and never call any method on the same Cache inside pred.
+// Panics if pred is nil.
+func (s TTLScope[K, V]) SetIf(key K, value V, pred func(old V, exists bool) bool) bool {
+	if pred == nil {
+		panic("cachex: nil predicate")
+	}
+	if s.cache == nil || s.cache.closed.Load() {
+		return false
+	}
+	return s.cache.shardFor(key).setIf(key, value, s.ttl, pred)
+}
+
+// Touch updates the TTL of an existing live key to this scope's TTL without
+// replacing its value. Pass NoTTL (-1) to remove expiration, or 0 to expire
+// (delete) the key immediately. Reports whether the key existed.
+func (s TTLScope[K, V]) Touch(key K) bool {
+	if s.cache == nil || s.cache.closed.Load() {
+		return false
+	}
+	return s.cache.shardFor(key).touch(key, s.ttl)
+}
+
+// TouchIf atomically evaluates pred(value) for an existing live key under the
+// shard write lock and updates its TTL to this scope's TTL only if pred returns
+// true. Passing 0 (or another non-positive TTL other than NoTTL) atomically
+// deletes key if it is live and satisfies pred. Absent or lazily expired keys
+// return false without calling pred.
+//
+// Keep pred short and never call any method on the same Cache inside pred.
+// Panics if pred is nil.
+func (s TTLScope[K, V]) TouchIf(key K, pred func(value V) bool) bool {
+	if pred == nil {
+		panic("cachex: nil predicate")
+	}
+	if s.cache == nil || s.cache.closed.Load() {
+		return false
+	}
+	return s.cache.shardFor(key).touchIf(key, s.ttl, pred)
 }

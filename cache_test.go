@@ -21,7 +21,7 @@ func TestBasicSetGetDeleteClear(t *testing.T) {
 	}
 
 	c.Set("a", 1)
-	c.SetWithTTL("b", 2, time.Minute)
+	c.WithTTL(time.Minute).Set("b", 2)
 
 	if v, ok := c.Get("a"); !ok || v != 1 {
 		t.Fatalf("Get(a) = (%d, %v), want (1, true)", v, ok)
@@ -57,7 +57,7 @@ func TestNewAndBuilderReuse(t *testing.T) {
 	if len(c1.shards) != defaultShards {
 		t.Fatalf("New() shards = %d, want %d", len(c1.shards), defaultShards)
 	}
-	c1.SetWithTTL("k", 7, time.Minute)
+	c1.WithTTL(time.Minute).Set("k", 7)
 	if v, ok := c1.Get("k"); !ok || v != 7 {
 		t.Fatalf("Get(k) = (%d, %v), want (7, true)", v, ok)
 	}
@@ -91,9 +91,9 @@ func TestDefaultTTL(t *testing.T) {
 		defer c.Close()
 
 		c.Set("default", "v1")
-		c.SetWithTTL("perm", "v2", NoTTL)
-		if !c.SetNX("nx", "v3") {
-			t.Fatal("expected SetNX to succeed")
+		c.WithTTL(NoTTL).Set("perm", "v2")
+		if !c.SetIf("nx", "v3", func(_ string, exists bool) bool { return !exists }) {
+			t.Fatal("expected SetIf insert-if-absent to succeed")
 		}
 
 		// Touch renews "default" after 3s with another 5s default TTL.
@@ -143,15 +143,26 @@ func TestPanicWithoutDefaultTTL(t *testing.T) {
 	defer c.Close()
 
 	assertPanics("Set", func() { c.Set("k", 1) })
-	assertPanics("SetNX", func() { c.SetNX("k", 1) })
+	assertPanics("SetIf", func() { c.SetIf("k", 1, func(_ int, exists bool) bool { return !exists }) })
 	assertPanics("Touch", func() { c.Touch("k") })
+	assertPanics("TouchIf", func() { c.TouchIf("k", func(_ int) bool { return true }) })
 	assertPanics("DefaultTTL(0)", func() { NewBuilder[string, int]().DefaultTTL(0).Build() })
 	assertPanics("DefaultTTL(-5s)", func() { NewBuilder[string, int]().DefaultTTL(-5 * time.Second).Build() })
 
-	// *WithTTL methods must still work without DefaultTTL.
-	c.SetWithTTL("k", 1, time.Minute)
+	// WithTTL scope methods must still work without DefaultTTL.
+	scope := c.WithTTL(time.Minute)
+	scope.Set("k", 1)
 	if v, ok := c.Get("k"); !ok || v != 1 {
 		t.Fatalf("Get(k) = (%d, %v), want (1, true)", v, ok)
+	}
+	if !scope.SetIf("k2", 2, func(_ int, exists bool) bool { return !exists }) {
+		t.Fatal("expected WithTTL().SetIf to succeed without DefaultTTL")
+	}
+	if !scope.Touch("k") {
+		t.Fatal("expected WithTTL().Touch to succeed without DefaultTTL")
+	}
+	if !scope.TouchIf("k", func(v int) bool { return v == 1 }) {
+		t.Fatal("expected WithTTL().TouchIf to succeed without DefaultTTL")
 	}
 }
 
@@ -176,7 +187,7 @@ func TestLazyExpirationBeforeTick(t *testing.T) {
 		var s shard[string, string]
 		s.init(time.Now(), defaultConfig(), 0, nil, nil)
 
-		s.set("k", "v", 500*time.Millisecond, false)
+		s.set("k", "v", 500*time.Millisecond)
 		if v, _, ok := s.get("k"); !ok || v != "v" {
 			t.Fatalf("expected live key before TTL, got (%q, %v)", v, ok)
 		}
@@ -217,7 +228,7 @@ func TestSubTickPrecisionWithin5ms(t *testing.T) {
 		defer c.Close()
 
 		for i, ttl := range ttls {
-			c.SetWithTTL(i, struct{}{}, ttl)
+			c.WithTTL(ttl).Set(i, struct{}{})
 		}
 
 		time.Sleep(13 * time.Second)
@@ -252,7 +263,7 @@ func TestBurstShortTTLsCoalescedWithin5ms(t *testing.T) {
 
 		for i := range count {
 			ttl := time.Duration(i+1) * time.Millisecond
-			c.SetWithTTL(i, struct{}{}, ttl)
+			c.WithTTL(ttl).Set(i, struct{}{})
 		}
 
 		time.Sleep(250 * time.Millisecond)
@@ -275,9 +286,9 @@ func TestIdleTickPreSortsOverflow(t *testing.T) {
 		defer c.Close()
 
 		// Add unsorted long-TTL entries (> 60s) into overflow.
-		c.SetWithTTL("long3", "3", 3*time.Hour)
-		c.SetWithTTL("long1", "1", 1*time.Hour)
-		c.SetWithTTL("long2", "2", 2*time.Hour)
+		c.WithTTL(3*time.Hour).Set("long3", "3")
+		c.WithTTL(1*time.Hour).Set("long1", "1")
+		c.WithTTL(2*time.Hour).Set("long2", "2")
 
 		s := &c.shards[0]
 		s.mu.RLock()
@@ -305,7 +316,7 @@ func TestTimeWheelProactiveExpiration(t *testing.T) {
 		c := NewBuilder[string, int]().Shards(1).WheelSize(10).Build()
 		defer c.Close()
 
-		c.SetWithTTL("short", 100, 3*time.Second)
+		c.WithTTL(3*time.Second).Set("short", 100)
 		if v, ok := c.Get("short"); !ok || v != 100 {
 			t.Fatalf("Get(short) = (%d, %v), want (100, true)", v, ok)
 		}
@@ -329,10 +340,10 @@ func TestOverflowLazySortAndPromotion(t *testing.T) {
 		defer c.Close()
 
 		// Insert long-TTL keys in unsorted order so they land in overflow.
-		c.SetWithTTL("week", "7d", 7*24*time.Hour)
-		c.SetWithTTL("two_hours", "2h", 2*time.Hour)
-		c.SetWithTTL("ninety_sec", "90s", 90*time.Second)
-		c.SetWithTTL("three_min", "3m", 3*time.Minute)
+		c.WithTTL(7*24*time.Hour).Set("week", "7d")
+		c.WithTTL(2*time.Hour).Set("two_hours", "2h")
+		c.WithTTL(90*time.Second).Set("ninety_sec", "90s")
+		c.WithTTL(3*time.Minute).Set("three_min", "3m")
 
 		if got := c.Len(); got != 4 {
 			t.Fatalf("Len() = %d, want 4", got)
@@ -378,12 +389,12 @@ func TestOverwriteZombieDoesNotDeleteNewValue(t *testing.T) {
 		c := NewBuilder[string, string]().Shards(1).WheelSize(16).Build()
 		defer c.Close()
 
-		c.SetWithTTL("k", "v1", 2*time.Second)
+		c.WithTTL(2*time.Second).Set("k", "v1")
 		time.Sleep(time.Second)
 		synctest.Wait()
 
 		// Overwrite with a longer TTL before v1 expires.
-		c.SetWithTTL("k", "v2", 10*time.Second)
+		c.WithTTL(10*time.Second).Set("k", "v2")
 
 		// Advance past v1's original expiration (2s).
 		time.Sleep(3 * time.Second)
@@ -409,8 +420,9 @@ func TestOverflowZombieCompaction(t *testing.T) {
 		defer c.Close()
 
 		// Repeatedly overwrite the same key with a long TTL (goes to overflow).
+		longTTL := c.WithTTL(time.Hour)
 		for i := range 200 {
-			c.SetWithTTL("hot", i, time.Hour)
+			longTTL.Set("hot", i)
 		}
 		if v, ok := c.Get("hot"); !ok || v != 199 {
 			t.Fatalf("Get(hot) = (%d, %v), want (199, true)", v, ok)
@@ -433,7 +445,7 @@ func TestGetWithTTL(t *testing.T) {
 		defer c.Close()
 
 		c.Set("perm", "forever")
-		c.SetWithTTL("temp", "ephemeral", 10*time.Second)
+		c.WithTTL(10*time.Second).Set("temp", "ephemeral")
 
 		v, ttl, ok := c.GetWithTTL("perm")
 		if !ok || v != "forever" || ttl != NoTTL {
@@ -584,16 +596,18 @@ func TestSameTickOverwriteReusesWheelSlot(t *testing.T) {
 	})
 }
 
-func TestSetNX(t *testing.T) {
+func TestSetIfInsertIfAbsent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := NewBuilder[string, string]().Shards(1).WheelSize(16).Build()
 		defer c.Close()
 
-		if !c.SetNXWithTTL("msg:1", "first", time.Second) {
-			t.Fatal("expected first SetNXWithTTL to succeed")
+		ifAbsent := func(_ string, exists bool) bool { return !exists }
+
+		if !c.WithTTL(time.Second).SetIf("msg:1", "first", ifAbsent) {
+			t.Fatal("expected first SetIf to succeed")
 		}
-		if c.SetNXWithTTL("msg:1", "second", time.Second) {
-			t.Fatal("expected duplicate SetNXWithTTL to fail while live")
+		if c.WithTTL(time.Second).SetIf("msg:1", "second", ifAbsent) {
+			t.Fatal("expected duplicate SetIf to fail while live")
 		}
 		if v, ok := c.Get("msg:1"); !ok || v != "first" {
 			t.Fatalf("Get(msg:1) = (%q, %v), want (first, true)", v, ok)
@@ -602,8 +616,8 @@ func TestSetNX(t *testing.T) {
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
 
-		if !c.SetNXWithTTL("msg:1", "second", 5*time.Second) {
-			t.Fatal("expected SetNXWithTTL to succeed after expiration")
+		if !c.WithTTL(5*time.Second).SetIf("msg:1", "second", ifAbsent) {
+			t.Fatal("expected SetIf to succeed after expiration")
 		}
 		if v, ok := c.Get("msg:1"); !ok || v != "second" {
 			t.Fatalf("Get(msg:1) = (%q, %v), want (second, true)", v, ok)
@@ -616,17 +630,17 @@ func TestTouch(t *testing.T) {
 		c := NewBuilder[string, string]().Shards(1).WheelSize(60).Build()
 		defer c.Close()
 
-		if c.TouchWithTTL("missing", time.Minute) {
-			t.Fatal("expected TouchWithTTL on missing key to return false")
+		if c.WithTTL(time.Minute).Touch("missing") {
+			t.Fatal("expected WithTTL().Touch on missing key to return false")
 		}
 
-		c.SetWithTTL("sess:1", "online", 3*time.Second)
+		c.WithTTL(3*time.Second).Set("sess:1", "online")
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
 
 		// Renew TTL to 10s before original 3s expiration.
-		if !c.TouchWithTTL("sess:1", 10*time.Second) {
-			t.Fatal("expected TouchWithTTL on live key to succeed")
+		if !c.WithTTL(10 * time.Second).Touch("sess:1") {
+			t.Fatal("expected WithTTL().Touch on live key to succeed")
 		}
 
 		time.Sleep(3 * time.Second)
@@ -635,9 +649,9 @@ func TestTouch(t *testing.T) {
 			t.Fatalf("expected renewed key to stay alive, got (%q, %v)", v, ok)
 		}
 
-		// TouchWithTTL with NoTTL removes expiration.
-		if !c.TouchWithTTL("sess:1", NoTTL) {
-			t.Fatal("expected TouchWithTTL(NoTTL) to succeed")
+		// WithTTL(NoTTL).Touch removes expiration.
+		if !c.WithTTL(NoTTL).Touch("sess:1") {
+			t.Fatal("expected WithTTL(NoTTL).Touch to succeed")
 		}
 		time.Sleep(30 * time.Second)
 		synctest.Wait()
@@ -645,12 +659,12 @@ func TestTouch(t *testing.T) {
 			t.Fatalf("GetWithTTL(sess:1) = (%q, %v, %v), want (online, NoTTL, true)", v, ttl, ok)
 		}
 
-		// TouchWithTTL with 0 expires (deletes) the key immediately.
-		if !c.TouchWithTTL("sess:1", 0) {
-			t.Fatal("expected TouchWithTTL(0) on live key to return true")
+		// WithTTL(0).Touch expires (deletes) the key immediately.
+		if !c.WithTTL(0).Touch("sess:1") {
+			t.Fatal("expected WithTTL(0).Touch on live key to return true")
 		}
 		if _, ok := c.Get("sess:1"); ok {
-			t.Fatal("expected key to be deleted after TouchWithTTL(0)")
+			t.Fatal("expected key to be deleted after WithTTL(0).Touch")
 		}
 	})
 }
@@ -660,26 +674,37 @@ func TestZeroAndNegativeTTLImmediateExpire(t *testing.T) {
 	defer c.Close()
 
 	// 0 and negative TTLs other than NoTTL (-1) must not store entries.
-	c.SetWithTTL("zero", "v", 0)
-	c.SetWithTTL("past", "v", -5*time.Second)
+	c.WithTTL(0).Set("zero", "v")
+	c.WithTTL(-5*time.Second).Set("past", "v")
 	if c.Has("zero") || c.Has("past") {
 		t.Fatal("expected 0 and -5s TTL entries to not be stored")
 	}
 
 	// Overwriting an existing key with ttl=0 deletes it immediately.
-	c.SetWithTTL("live", "v1", time.Minute)
-	c.SetWithTTL("live", "v2", 0)
+	c.WithTTL(time.Minute).Set("live", "v1")
+	c.WithTTL(0).Set("live", "v2")
 	if c.Has("live") {
-		t.Fatal("expected SetWithTTL(0) to delete existing key")
+		t.Fatal("expected WithTTL(0).Set to delete existing key")
 	}
 
-	// SetNXWithTTL with ttl=0 must not store and must not delete existing live key.
-	if c.SetNXWithTTL("nx-zero", "v", 0) {
-		t.Fatal("expected SetNXWithTTL(0) to return false")
+	// WithTTL(0).SetIf must return false without calling pred or deleting an existing live key.
+	predCalled := false
+	failIfCalled := func(_ string, _ bool) bool {
+		predCalled = true
+		return true
 	}
-	c.SetWithTTL("nx-live", "v1", time.Minute)
-	if c.SetNXWithTTL("nx-live", "v2", 0) {
-		t.Fatal("expected SetNXWithTTL(0) on live key to return false")
+	if c.WithTTL(0).SetIf("nx-zero", "v", failIfCalled) {
+		t.Fatal("expected WithTTL(0).SetIf to return false")
+	}
+	if c.WithTTL(-5*time.Second).SetIf("nx-neg", "v", failIfCalled) {
+		t.Fatal("expected WithTTL(-5s).SetIf to return false")
+	}
+	c.WithTTL(time.Minute).Set("nx-live", "v1")
+	if c.WithTTL(0).SetIf("nx-live", "v2", failIfCalled) {
+		t.Fatal("expected WithTTL(0).SetIf on live key to return false")
+	}
+	if predCalled {
+		t.Fatal("expected pred not to be called for non-positive TTL != NoTTL")
 	}
 	if v, ok := c.Get("nx-live"); !ok || v != "v1" {
 		t.Fatalf("expected nx-live to remain intact, got (%q, %v)", v, ok)
@@ -740,8 +765,9 @@ func TestOnEvictReasons(t *testing.T) {
 		rClosed := &trackedResource{name: "closed"}
 
 		// 1. EvictReplaced
-		c.SetWithTTL("k1", rReplaced, time.Minute)
-		c.SetWithTTL("k1", rDeleted, time.Minute)
+		oneMin := c.WithTTL(time.Minute)
+		oneMin.Set("k1", rReplaced)
+		oneMin.Set("k1", rDeleted)
 		if rReplaced.calls.Load() != 1 || EvictReason(rReplaced.reason.Load()) != EvictReplaced || rReplaced.gotKey.Load() != "k1" {
 			t.Fatalf("rReplaced: calls=%d reason=%v key=%v, want 1 replaced k1", rReplaced.calls.Load(), EvictReason(rReplaced.reason.Load()), rReplaced.gotKey.Load())
 		}
@@ -753,7 +779,7 @@ func TestOnEvictReasons(t *testing.T) {
 		}
 
 		// 3. EvictExpired (proactive wheel tick)
-		c.SetWithTTL("exp", rExpired, 2*time.Second)
+		c.WithTTL(2*time.Second).Set("exp", rExpired)
 		time.Sleep(2010 * time.Millisecond)
 		synctest.Wait()
 		if rExpired.calls.Load() != 1 || EvictReason(rExpired.reason.Load()) != EvictExpired || rExpired.gotKey.Load() != "exp" {
@@ -764,10 +790,10 @@ func TestOnEvictReasons(t *testing.T) {
 		capItems := []*trackedResource{
 			{name: "c1"}, {name: "c2"}, {name: "c3"}, {name: "c4"},
 		}
-		c.SetWithTTL("c1", capItems[0], time.Minute)
-		c.SetWithTTL("c2", capItems[1], time.Minute)
-		c.SetWithTTL("c3", capItems[2], time.Minute)
-		c.SetWithTTL("c4", capItems[3], time.Minute)
+		oneMin.Set("c1", capItems[0])
+		oneMin.Set("c2", capItems[1])
+		oneMin.Set("c3", capItems[2])
+		oneMin.Set("c4", capItems[3])
 		capEvicted := 0
 		for _, item := range capItems {
 			if item.calls.Load() == 1 && EvictReason(item.reason.Load()) == EvictCapacity && item.gotKey.Load() == item.name {
@@ -780,7 +806,7 @@ func TestOnEvictReasons(t *testing.T) {
 
 		// 5. EvictClosed (drains remaining live entries on Close)
 		c.Clear()
-		c.SetWithTTL("stay", rClosed, NoTTL)
+		c.WithTTL(NoTTL).Set("stay", rClosed)
 		c.Close()
 		if rClosed.calls.Load() != 1 || EvictReason(rClosed.reason.Load()) != EvictClosed || rClosed.gotKey.Load() != "stay" {
 			t.Fatalf("rClosed: calls=%d reason=%v key=%v, want 1 closed stay", rClosed.calls.Load(), EvictReason(rClosed.reason.Load()), rClosed.gotKey.Load())
@@ -805,14 +831,14 @@ func TestOnEvictReentrantNoDeadlock(t *testing.T) {
 					// Re-enter Cache methods from inside OnEvict; must never deadlock.
 					_ = c.Len()
 					_, _ = c.Get("other")
-					c.SetWithTTL("reborn:"+key, &trackedResource{name: "reborn"}, time.Minute)
+					c.WithTTL(time.Minute).Set("reborn:"+key, &trackedResource{name: "reborn"})
 				}
 			}).
 			Build()
 		defer c.Close()
 
 		res := &trackedResource{name: "reentrant"}
-		c.SetWithTTL("k", res, 1500*time.Millisecond)
+		c.WithTTL(1500*time.Millisecond).Set("k", res)
 		time.Sleep(1510 * time.Millisecond)
 		synctest.Wait()
 
@@ -837,7 +863,7 @@ func TestTakeTransfersOwnershipWithoutOnEvict(t *testing.T) {
 		defer c.Close()
 
 		live := &trackedResource{name: "live"}
-		c.SetWithTTL("live", live, time.Minute)
+		c.WithTTL(time.Minute).Set("live", live)
 
 		got, ok := c.Take("live")
 		if !ok || got != live {
@@ -859,7 +885,7 @@ func TestTakeTransfersOwnershipWithoutOnEvict(t *testing.T) {
 			v.record(k, r)
 		}, nil)
 		expired := &trackedResource{name: "expired"}
-		s.set("exp", expired, time.Second, false)
+		s.set("exp", expired, time.Second)
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
 
@@ -911,7 +937,7 @@ func TestSameSubSlotOverwriteReusesVersion(t *testing.T) {
 		defer c.Close()
 
 		for i := range 1000 {
-			c.SetWithTTL("fast", i, 50*time.Millisecond)
+			c.WithTTL(50*time.Millisecond).Set("fast", i)
 		}
 
 		s := &c.shards[0]
@@ -989,14 +1015,15 @@ func TestEvictWorkersBurstAndClose(t *testing.T) {
 			}).
 			Build()
 
+		burstTTL := c.WithTTL(50 * time.Millisecond)
 		for i := range total {
-			c.SetWithTTL(i, struct{}{}, 50*time.Millisecond)
+			burstTTL.Set(i, struct{}{})
 		}
 
 		// A later key at 70ms must still be expired out of the cache on time by
 		// tickLoop (<= 75ms) even while workers are busy running the 1000 slow
 		// callbacks from the 50ms burst.
-		c.SetWithTTL(total+1, struct{}{}, 70*time.Millisecond)
+		c.WithTTL(70*time.Millisecond).Set(total+1, struct{}{})
 
 		// At t=75ms: tickLoop must NOT have been blocked by the 1000x1ms callbacks
 		// (which take ~250ms across 4 workers), so key total+1 is already evicted.
@@ -1038,7 +1065,7 @@ func TestLazyWheelSlotsAndPhaseLock(t *testing.T) {
 		s := &c.shards[0]
 
 		// 1. Pure NoTTL cache: slots and subSlots stay nil and hasTimed stays false.
-		c.SetWithTTL("forever", 1, NoTTL)
+		c.WithTTL(NoTTL).Set("forever", 1)
 		s.mu.RLock()
 		if s.wheel.slots != nil || s.wheel.subSlots != nil || s.hasTimed.Load() {
 			s.mu.RUnlock()
@@ -1052,7 +1079,7 @@ func TestLazyWheelSlotsAndPhaseLock(t *testing.T) {
 		time.Sleep(2500 * time.Millisecond)
 		synctest.Wait()
 
-		c.SetWithTTL("mid-second", 2, 1200*time.Millisecond)
+		c.WithTTL(1200*time.Millisecond).Set("mid-second", 2)
 		s.mu.RLock()
 		if len(s.wheel.slots) != 5 || s.wheel.subSlots != nil || !s.hasTimed.Load() {
 			s.mu.RUnlock()
@@ -1084,7 +1111,7 @@ func TestLazyWheelSlotsAndPhaseLock(t *testing.T) {
 			t.Fatal("expected slots=nil and hasTimed=false after Clear")
 		}
 		s.mu.RUnlock()
-		c.SetWithTTL("sub-only", 3, 80*time.Millisecond)
+		c.WithTTL(80*time.Millisecond).Set("sub-only", 3)
 		time.Sleep(85 * time.Millisecond)
 		synctest.Wait()
 		if c.Has("sub-only") {
@@ -1099,7 +1126,7 @@ func TestLazySlotsOverflowPromotion(t *testing.T) {
 		defer c.Close()
 
 		// Insert only an overflow entry (> 4s): slots and subSlots remain nil until promotion.
-		c.SetWithTTL("far", 1, 7*time.Second)
+		c.WithTTL(7*time.Second).Set("far", 1)
 		s := &c.shards[0]
 		s.mu.RLock()
 		if s.wheel.slots != nil || s.wheel.subSlots != nil {
@@ -1124,7 +1151,7 @@ func TestLazySlotsOverflowPromotion(t *testing.T) {
 	})
 }
 
-func TestNoTTLOverwriteAndSetNXLazyClock(t *testing.T) {
+func TestNoTTLOverwriteAndSetIfLazyClock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var reasons []EvictReason
 		var mu sync.Mutex
@@ -1139,37 +1166,39 @@ func TestNoTTLOverwriteAndSetNXLazyClock(t *testing.T) {
 			Build()
 		defer c.Close()
 
-		// Overwrite a live TTL entry with NoTTL -> EvictReplaced.
-		c.SetWithTTL("k", 1, 5*time.Second)
-		c.SetWithTTL("k", 2, NoTTL)
+		ifAbsent := func(_ int, exists bool) bool { return !exists }
 
-		// SetNX with NoTTL on a live NoTTL key -> false.
-		if c.SetNXWithTTL("k", 3, NoTTL) {
-			t.Fatal("expected SetNXWithTTL(NoTTL) on live key to fail")
+		// Overwrite a live TTL entry with NoTTL -> EvictReplaced.
+		c.WithTTL(5*time.Second).Set("k", 1)
+		c.WithTTL(NoTTL).Set("k", 2)
+
+		// SetIf insert-if-absent with NoTTL on a live NoTTL key -> false.
+		if c.WithTTL(NoTTL).SetIf("k", 3, ifAbsent) {
+			t.Fatal("expected WithTTL(NoTTL).SetIf on live key to fail")
 		}
 
-		// SetNX with NoTTL on a lazily expired entry directly on shard -> EvictExpired.
+		// SetIf with NoTTL on a lazily expired entry directly on shard -> EvictExpired.
 		var s shard[string, int]
 		s.init(time.Now(), defaultConfig(), 0, func(_ string, _ int, r EvictReason) {
 			mu.Lock()
 			reasons = append(reasons, r)
 			mu.Unlock()
 		}, nil)
-		s.set("exp", 10, time.Second, false)
+		s.set("exp", 10, time.Second)
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
 
-		if !s.set("exp", 20, NoTTL, true) {
-			t.Fatal("expected setNX(NoTTL) on lazily expired entry to succeed")
+		if !s.setIf("exp", 20, NoTTL, ifAbsent) {
+			t.Fatal("expected setIf(NoTTL) on lazily expired entry to succeed")
 		}
-		s.set("exp2", 30, time.Second, false)
+		s.set("exp2", 30, time.Second)
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
-		s.set("exp2", 40, NoTTL, false)
+		s.set("exp2", 40, NoTTL)
 
 		// Touch with NoTTL and 0 on lazily expired entries must report false and fire EvictExpired.
-		s.set("exp3", 50, time.Second, false)
-		s.set("exp4", 60, time.Second, false)
+		s.set("exp3", 50, time.Second)
+		s.set("exp4", 60, time.Second)
 		time.Sleep(1100 * time.Millisecond)
 		synctest.Wait()
 		if s.touch("exp3", NoTTL) {
@@ -1202,8 +1231,9 @@ func TestMainWheelSlotBufferReleasedOnDrain(t *testing.T) {
 		c := NewBuilder[int, int]().Shards(1).WheelSize(10).Build()
 		defer c.Close()
 
+		twoSec := c.WithTTL(2 * time.Second)
 		for i := range 200 {
-			c.SetWithTTL(i, i, 2*time.Second)
+			twoSec.Set(i, i)
 		}
 
 		time.Sleep(2100 * time.Millisecond)
@@ -1238,13 +1268,13 @@ func TestOnEvictPanicIsolationTimerWorkersAndClose(t *testing.T) {
 			}).
 			Build()
 
-		c.SetWithTTL("boom", 1, 40*time.Millisecond)
-		c.SetWithTTL("ok1", 2, 40*time.Millisecond)
+		c.WithTTL(40*time.Millisecond).Set("boom", 1)
+		c.WithTTL(40*time.Millisecond).Set("ok1", 2)
 		time.Sleep(50 * time.Millisecond)
 		synctest.Wait()
 
 		// Subsequent expiration must still fire (tickLoop survived the panic).
-		c.SetWithTTL("ok2", 3, 40*time.Millisecond)
+		c.WithTTL(40*time.Millisecond).Set("ok2", 3)
 		time.Sleep(50 * time.Millisecond)
 		synctest.Wait()
 
@@ -1253,7 +1283,7 @@ func TestOnEvictPanicIsolationTimerWorkersAndClose(t *testing.T) {
 		}
 
 		// Ordinary mutations must propagate panics to the caller.
-		c.SetWithTTL("boom", 4, NoTTL)
+		c.WithTTL(NoTTL).Set("boom", 4)
 		func() {
 			defer func() {
 				if r := recover(); r == nil {
@@ -1276,8 +1306,9 @@ func TestOnEvictPanicIsolationTimerWorkersAndClose(t *testing.T) {
 				}
 			}).
 			Build()
+		permClose := cClose.WithTTL(NoTTL)
 		for i := range 20 {
-			cClose.SetWithTTL(i, i, NoTTL)
+			permClose.Set(i, i)
 		}
 		cClose.Close()
 		if got := closedCount.Load(); got != 10 {
@@ -1300,8 +1331,9 @@ func TestOnEvictPanicIsolationTimerWorkersAndClose(t *testing.T) {
 				}
 			}).
 			Build()
+		fastWorkers := cWorkers.WithTTL(40 * time.Millisecond)
 		for i := range 50 {
-			cWorkers.SetWithTTL(i, i, 40*time.Millisecond)
+			fastWorkers.Set(i, i)
 		}
 		time.Sleep(60 * time.Millisecond)
 		synctest.Wait()
@@ -1323,7 +1355,7 @@ func TestNotifyEarlyPruning(t *testing.T) {
 
 		setCapture := func(k string, v int, ttl time.Duration) int64 {
 			lastNotify = 0
-			s.set(k, v, ttl, false)
+			s.set(k, v, ttl)
 			return lastNotify
 		}
 
@@ -1371,28 +1403,28 @@ func TestEarlyWakeupRunsBeforeOldValueOnEvict(t *testing.T) {
 		)
 
 		// 1. Set overwriting NoTTL with 100ms TTL -> notify before EvictReplaced.
-		s.set("k", 1, NoTTL, false)
-		s.set("k", 2, 100*time.Millisecond, false)
+		s.set("k", 1, NoTTL)
+		s.set("k", 2, 100*time.Millisecond)
 		if !slices.Equal(order, []string{"notify", "evict:replaced"}) {
 			t.Fatalf("overwrite order = %v, want [notify evict:replaced]", order)
 		}
 		order = order[:0]
 
 		// 2. Set triggering capacity eviction with tighter 50ms TTL -> notify before EvictCapacity.
-		s.set("k2", 3, 50*time.Millisecond, false)
+		s.set("k2", 3, 50*time.Millisecond)
 		if !slices.Equal(order, []string{"notify", "evict:capacity"}) {
 			t.Fatalf("capacity order = %v, want [notify evict:capacity]", order)
 		}
 
-		// 3. SetNX triggering capacity eviction on a NoTTL victim with 20ms TTL -> notify before EvictCapacity.
+		// 3. SetIf triggering capacity eviction on a NoTTL victim with 20ms TTL -> notify before EvictCapacity.
 		s.clear(EvictDeleted)
 		order = order[:0]
-		s.set("k3", 4, NoTTL, false)
-		if !s.set("k4", 5, 20*time.Millisecond, true) {
-			t.Fatal("expected setNX to succeed")
+		s.set("k3", 4, NoTTL)
+		if !s.setIf("k4", 5, 20*time.Millisecond, func(_ int, exists bool) bool { return !exists }) {
+			t.Fatal("expected setIf to succeed")
 		}
 		if !slices.Equal(order, []string{"notify", "evict:capacity"}) {
-			t.Fatalf("setNX capacity order = %v, want [notify evict:capacity]", order)
+			t.Fatalf("setIf capacity order = %v, want [notify evict:capacity]", order)
 		}
 	})
 }
@@ -1420,10 +1452,10 @@ func TestSlowOrPanickingReplaceCallbackDoesNotDelayEarlyWakeup(t *testing.T) {
 			Build()
 		defer c.Close()
 
-		c.SetWithTTL("k", 1, NoTTL)
+		c.WithTTL(NoTTL).Set("k", 1)
 		var wg sync.WaitGroup
 		wg.Go(func() {
-			c.SetWithTTL("k", 2, 20*time.Millisecond)
+			c.WithTTL(20*time.Millisecond).Set("k", 2)
 		})
 
 		time.Sleep(25 * time.Millisecond)
@@ -1465,7 +1497,7 @@ func TestSlowOrPanickingReplaceCallbackDoesNotDelayEarlyWakeup(t *testing.T) {
 			Build()
 		defer c.Close()
 
-		c.SetWithTTL("k1", 1, NoTTL)
+		c.WithTTL(NoTTL).Set("k1", 1)
 		panicked := false
 		func() {
 			defer func() {
@@ -1473,13 +1505,13 @@ func TestSlowOrPanickingReplaceCallbackDoesNotDelayEarlyWakeup(t *testing.T) {
 					panicked = true
 				}
 			}()
-			c.SetWithTTL("k1", 2, 20*time.Millisecond)
+			c.WithTTL(20*time.Millisecond).Set("k1", 2)
 		}()
 		if !panicked {
 			t.Fatal("expected EvictReplaced panic to propagate to caller")
 		}
 
-		c.SetWithTTL("k2", 3, 50*time.Millisecond)
+		c.WithTTL(50*time.Millisecond).Set("k2", 3)
 
 		time.Sleep(55 * time.Millisecond)
 		synctest.Wait()
@@ -1537,7 +1569,7 @@ func TestWheelToSubPromotionUpdatesFlagAndReusesSubSlot(t *testing.T) {
 		defer c.Close()
 
 		// Lands in 1s wheel slot 1 (bucket 1).
-		c.SetWithTTL("k", 0, 1250*time.Millisecond)
+		c.WithTTL(1250*time.Millisecond).Set("k", 0)
 		s := &c.shards[0]
 		s.mu.RLock()
 		verBefore := s.items["k"].version
@@ -1561,9 +1593,10 @@ func TestWheelToSubPromotionUpdatesFlagAndReusesSubSlot(t *testing.T) {
 		}
 
 		// Repeated same-sub-slot overwrites & touches must reuse the promoted slot.
+		subScope := c.WithTTL(250 * time.Millisecond)
 		for i := 1; i <= 100; i++ {
-			c.SetWithTTL("k", i, 250*time.Millisecond)
-			if !c.TouchWithTTL("k", 250*time.Millisecond) {
+			subScope.Set("k", i)
+			if !subScope.Touch("k") {
 				t.Fatalf("touch %d failed", i)
 			}
 		}
@@ -1595,7 +1628,7 @@ func TestOverflowPromotionUpdatesFlagsReusesSlotsAndDropsZombies(t *testing.T) {
 		c := NewBuilder[string, int]().Shards(1).WheelSize(4).Build()
 		defer c.Close()
 
-		c.SetWithTTL("far", 0, 7*time.Second)
+		c.WithTTL(7*time.Second).Set("far", 0)
 		s := &c.shards[0]
 		s.mu.RLock()
 		verOverflow := s.items["far"].version
@@ -1616,9 +1649,10 @@ func TestOverflowPromotionUpdatesFlagsReusesSlotsAndDropsZombies(t *testing.T) {
 		}
 
 		// Overwrite/touch within the same 1s bucket (3s remaining -> bucket 7) reuses slot.
+		threeSec := c.WithTTL(3 * time.Second)
 		for i := 1; i <= 50; i++ {
-			c.SetWithTTL("far", i, 3*time.Second)
-			if !c.TouchWithTTL("far", 3*time.Second) {
+			threeSec.Set("far", i)
+			if !threeSec.Touch("far") {
 				t.Fatalf("touch %d failed", i)
 			}
 		}
@@ -1645,7 +1679,7 @@ func TestOverflowPromotionUpdatesFlagsReusesSlotsAndDropsZombies(t *testing.T) {
 		c := NewBuilder[string, int]().Shards(1).WheelSize(4).Build()
 		defer c.Close()
 
-		c.SetWithTTL("ghost", 1, 7*time.Second)
+		c.WithTTL(7*time.Second).Set("ghost", 1)
 		c.Delete("ghost")
 
 		time.Sleep(4 * time.Second)
@@ -1669,13 +1703,13 @@ func TestBusyShardPreSortsOverflowNearRevolution(t *testing.T) {
 		defer c.Close()
 
 		// Unsorted overflow entries (> 20s).
-		c.SetWithTTL("o3", 3, 120*time.Second)
-		c.SetWithTTL("o1", 1, 40*time.Second)
-		c.SetWithTTL("o2", 2, 80*time.Second)
+		c.WithTTL(120*time.Second).Set("o3", 3)
+		c.WithTTL(40*time.Second).Set("o1", 1)
+		c.WithTTL(80*time.Second).Set("o2", 2)
 
 		// Keep every single 1s tick busy (didWork == true) from t=1..15s.
 		for sec := 1; sec <= 15; sec++ {
-			c.SetWithTTL(fmt.Sprintf("busy-%d", sec), sec, time.Duration(sec)*time.Second)
+			c.WithTTL(time.Duration(sec)*time.Second).Set(fmt.Sprintf("busy-%d", sec), sec)
 		}
 
 		// Advance into the pre-revolution window (ticksUntilRev <= 10 at t=10s+).
@@ -1692,6 +1726,499 @@ func TestBusyShardPreSortsOverflowNearRevolution(t *testing.T) {
 	})
 }
 
+func TestTTLScopeReuseAndZeroValue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Zero-value TTLScope is a safe no-op for valid calls and still checks nil predicates.
+		var zeroScope TTLScope[string, int]
+		zeroScope.Set("k", 1)
+		if zeroScope.SetIf("k", 1, func(_ int, _ bool) bool { return true }) {
+			t.Fatal("expected zero TTLScope.SetIf to return false")
+		}
+		if zeroScope.Touch("k") {
+			t.Fatal("expected zero TTLScope.Touch to return false")
+		}
+		if zeroScope.TouchIf("k", func(_ int) bool { return true }) {
+			t.Fatal("expected zero TTLScope.TouchIf to return false")
+		}
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatal("expected zero TTLScope.SetIf(nil) to panic")
+				}
+			}()
+			zeroScope.SetIf("k", 1, nil)
+		}()
+
+		c := NewBuilder[string, int]().Shards(4).WheelSize(16).DefaultTTL(10 * time.Second).Build()
+		defer c.Close()
+
+		short := c.WithTTL(2 * time.Second)
+		perm := c.WithTTL(NoTTL)
+
+		// Copy and use scopes concurrently without mutating each other or default TTL.
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			shortCopy := short
+			shortCopy.Set("short", 1)
+		})
+		wg.Go(func() {
+			permCopy := perm
+			permCopy.Set("perm", 2)
+		})
+		c.Set("default", 3)
+		wg.Wait()
+
+		time.Sleep(2500 * time.Millisecond)
+		synctest.Wait()
+
+		if c.Has("short") {
+			t.Fatal("expected short scope entry to expire at 2s")
+		}
+		if v, ok := c.Get("default"); !ok || v != 3 {
+			t.Fatalf("Get(default) = (%d, %v), want (3, true)", v, ok)
+		}
+		if v, ttl, ok := c.GetWithTTL("perm"); !ok || v != 2 || ttl != NoTTL {
+			t.Fatalf("GetWithTTL(perm) = (%d, %v, %v), want (2, NoTTL, true)", v, ttl, ok)
+		}
+	})
+}
+
+func TestSetIfSemantics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		type versioned struct {
+			ver int
+			val string
+		}
+		c := NewBuilder[string, versioned]().Shards(1).WheelSize(16).DefaultTTL(time.Minute).Build()
+		defer c.Close()
+
+		// Update-only on absent key fails.
+		if c.SetIf("doc", versioned{ver: 1, val: "v1"}, func(_ versioned, exists bool) bool { return exists }) {
+			t.Fatal("expected update-only SetIf on absent key to fail")
+		}
+
+		// Monotonic version guard: insert when absent or newer version.
+		newer := func(next int) func(versioned, bool) bool {
+			return func(old versioned, exists bool) bool {
+				return !exists || old.ver < next
+			}
+		}
+		if !c.SetIf("doc", versioned{ver: 2, val: "v2"}, newer(2)) {
+			t.Fatal("expected initial SetIf to insert")
+		}
+		if c.SetIf("doc", versioned{ver: 1, val: "stale"}, newer(1)) {
+			t.Fatal("expected stale version SetIf to be rejected")
+		}
+		if c.SetIf("doc", versioned{ver: 2, val: "dup"}, newer(2)) {
+			t.Fatal("expected equal version SetIf to be rejected")
+		}
+		if !c.SetIf("doc", versioned{ver: 3, val: "v3"}, newer(3)) {
+			t.Fatal("expected newer version SetIf to overwrite")
+		}
+		if got, ok := c.Get("doc"); !ok || got.ver != 3 || got.val != "v3" {
+			t.Fatalf("Get(doc) = (%+v, %v), want ({3 v3}, true)", got, ok)
+		}
+
+		// Lazily expired entry on shard directly (before tick):
+		// 1) pred receives (zero, false); when pred returns false, entry is eagerly deleted & EvictExpired fires.
+		var events []EvictReason
+		var s shard[string, int]
+		s.init(time.Now(), defaultConfig(), 0, func(_ string, _ int, r EvictReason) {
+			events = append(events, r)
+		}, nil)
+		s.set("stale-reject", 10, time.Second)
+		s.set("stale-accept", 20, time.Second)
+		time.Sleep(1100 * time.Millisecond)
+		synctest.Wait()
+
+		var sawOld int
+		var sawExists bool
+		if s.setIf("stale-reject", 99, time.Minute, func(old int, exists bool) bool {
+			sawOld = old
+			sawExists = exists
+			return false
+		}) {
+			t.Fatal("expected SetIf returning false to not store")
+		}
+		if sawOld != 0 || sawExists {
+			t.Fatalf("pred on lazily expired key saw (%d, %v), want (0, false)", sawOld, sawExists)
+		}
+		if _, ok := s.items["stale-reject"]; ok {
+			t.Fatal("expected rejected lazily expired entry to be eagerly removed from shard map")
+		}
+
+		// 2) when pred returns true on lazily expired entry, new value is stored and EvictExpired (not EvictReplaced) fires.
+		if !s.setIf("stale-accept", 77, time.Minute, func(old int, exists bool) bool {
+			return !exists && old == 0
+		}) {
+			t.Fatal("expected SetIf accepting lazily expired key to succeed")
+		}
+		if v, _, ok := s.get("stale-accept"); !ok || v != 77 {
+			t.Fatalf("s.get(stale-accept) = (%d, %v), want (77, true)", v, ok)
+		}
+		if !slices.Equal(events, []EvictReason{EvictExpired, EvictExpired}) {
+			t.Fatalf("events = %v, want [expired expired]", events)
+		}
+
+		// Nil predicate panics; closed cache returns false without calling pred.
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatal("expected Cache.SetIf(nil) to panic")
+				}
+			}()
+			c.SetIf("doc", versioned{}, nil)
+		}()
+		c.Close()
+		called := false
+		if c.SetIf("doc", versioned{}, func(_ versioned, _ bool) bool {
+			called = true
+			return true
+		}) {
+			t.Fatal("expected SetIf on closed cache to return false")
+		}
+		if called {
+			t.Fatal("expected pred not to be called on closed cache")
+		}
+	})
+}
+
+func TestTouchIfSemantics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var reasons []EvictReason
+		var mu sync.Mutex
+		c := NewBuilder[string, string]().
+			Shards(1).
+			WheelSize(60).
+			DefaultTTL(10 * time.Second).
+			OnEvict(func(_ string, _ string, r EvictReason) {
+				mu.Lock()
+				reasons = append(reasons, r)
+				mu.Unlock()
+			}).
+			Build()
+		defer c.Close()
+
+		// Absent key must not invoke pred.
+		called := false
+		if c.TouchIf("missing", func(_ string) bool {
+			called = true
+			return true
+		}) {
+			t.Fatal("expected TouchIf on absent key to return false")
+		}
+		if called {
+			t.Fatal("expected pred not to be called for absent key")
+		}
+
+		// Live key: mismatching pred preserves original 3s TTL.
+		c.WithTTL(3*time.Second).Set("lock:1", "owner-A")
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+
+		if c.TouchIf("lock:1", func(v string) bool { return v == "owner-B" }) {
+			t.Fatal("expected TouchIf with wrong owner to return false")
+		}
+		// Matching pred renews to default 10s TTL (no OnEvict fired).
+		if !c.TouchIf("lock:1", func(v string) bool { return v == "owner-A" }) {
+			t.Fatal("expected TouchIf with matching owner to return true")
+		}
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if v, ok := c.Get("lock:1"); !ok || v != "owner-A" {
+			t.Fatalf("expected renewed lock:1 to stay alive, got (%q, %v)", v, ok)
+		}
+
+		// Conditional delete via WithTTL(0).TouchIf: wrong owner keeps key, right owner deletes with EvictDeleted.
+		if c.WithTTL(0).TouchIf("lock:1", func(v string) bool { return v == "owner-B" }) {
+			t.Fatal("expected WithTTL(0).TouchIf with wrong owner to return false")
+		}
+		if !c.Has("lock:1") {
+			t.Fatal("expected key to survive failed conditional delete")
+		}
+		if !c.WithTTL(0).TouchIf("lock:1", func(v string) bool { return v == "owner-A" }) {
+			t.Fatal("expected WithTTL(0).TouchIf with matching owner to delete key")
+		}
+		if c.Has("lock:1") {
+			t.Fatal("expected key to be deleted after matching WithTTL(0).TouchIf")
+		}
+
+		// Lazily expired key directly on shard: pred must NOT be called, stale entry removed with EvictExpired.
+		var s shard[string, string]
+		s.init(time.Now(), defaultConfig(), 0, func(_ string, _ string, r EvictReason) {
+			mu.Lock()
+			reasons = append(reasons, r)
+			mu.Unlock()
+		}, nil)
+		s.set("stale", "owner-A", time.Second)
+		time.Sleep(1100 * time.Millisecond)
+		synctest.Wait()
+
+		stalePredCalled := false
+		if s.touchIf("stale", time.Minute, func(_ string) bool {
+			stalePredCalled = true
+			return true
+		}) {
+			t.Fatal("expected touchIf on lazily expired key to return false")
+		}
+		if stalePredCalled {
+			t.Fatal("expected pred not to be called on lazily expired key")
+		}
+		if _, ok := s.items["stale"]; ok {
+			t.Fatal("expected lazily expired key to be eagerly removed by touchIf")
+		}
+
+		mu.Lock()
+		gotReasons := slices.Clone(reasons)
+		mu.Unlock()
+		if !slices.Equal(gotReasons, []EvictReason{EvictDeleted, EvictExpired}) {
+			t.Fatalf("reasons = %v, want [deleted expired]", gotReasons)
+		}
+
+		// Nil predicate panics; closed cache returns false without calling pred.
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatal("expected TouchIf(nil) to panic")
+				}
+			}()
+			c.TouchIf("k", nil)
+		}()
+		c.Close()
+		closedCalled := false
+		if c.TouchIf("k", func(_ string) bool {
+			closedCalled = true
+			return true
+		}) {
+			t.Fatal("expected TouchIf on closed cache to return false")
+		}
+		if closedCalled {
+			t.Fatal("expected pred not to be called on closed cache")
+		}
+	})
+}
+
+func TestGetWithAndGetMutWithSemantics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		type stats struct {
+			hits int
+			tag  string
+		}
+		var evicts atomic.Int32
+		c := NewBuilder[string, stats]().
+			Shards(1).
+			WheelSize(60).
+			OnEvict(func(_ string, _ stats, _ EvictReason) {
+				evicts.Add(1)
+			}).
+			Build()
+		defer c.Close()
+
+		// Absent key does not invoke fn.
+		called := false
+		if got, ok := c.GetWith("missing", func(v stats) int {
+			called = true
+			return v.hits
+		}); ok || got != 0 || called {
+			t.Fatalf("GetWith(missing) = (%d, %v, called=%v), want (0, false, false)", got, ok, called)
+		}
+		if got, ok := c.GetMutWith("missing", func(v stats) (stats, int) {
+			called = true
+			return v, v.hits
+		}); ok || got != 0 || called {
+			t.Fatalf("GetMutWith(missing) = (%d, %v, called=%v), want (0, false, false)", got, ok, called)
+		}
+
+		// Live key: GetMutWith updates value without changing TTL or triggering EvictReplaced.
+		c.WithTTL(10*time.Second).Set("s1", stats{hits: 1, tag: "alpha"})
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+
+		newHits, ok := c.GetMutWith("s1", func(v stats) (stats, int) {
+			v.hits += 5
+			v.tag = "beta"
+			return v, v.hits
+		})
+		if !ok || newHits != 6 {
+			t.Fatalf("GetMutWith(s1) = (%d, %v), want (6, true)", newHits, ok)
+		}
+		if evicts.Load() != 0 {
+			t.Fatalf("GetMutWith must not trigger OnEvict, got %d", evicts.Load())
+		}
+
+		gotTag, ok := c.GetWith("s1", func(v stats) string {
+			return fmt.Sprintf("%s:%d", v.tag, v.hits)
+		})
+		if !ok || gotTag != "beta:6" {
+			t.Fatalf("GetWith(s1) = (%q, %v), want (beta:6, true)", gotTag, ok)
+		}
+
+		// Remaining TTL must stay ~7s (not reset to 10s).
+		_, remTTL, ok := c.GetWithTTL("s1")
+		if !ok || remTTL < 6*time.Second || remTTL > 8*time.Second {
+			t.Fatalf("remaining TTL after GetMutWith = %v (ok=%v), want ~7s", remTTL, ok)
+		}
+
+		// Lazily expired entry directly on shard:
+		// GetWith skips write lock and returns (zero, false); GetMutWith cleans up and fires EvictExpired.
+		var reasons []EvictReason
+		var s shard[string, stats]
+		s.init(time.Now(), defaultConfig(), 0, func(_ string, _ stats, r EvictReason) {
+			reasons = append(reasons, r)
+		}, nil)
+		s.set("stale", stats{hits: 9}, time.Second)
+		time.Sleep(1100 * time.Millisecond)
+		synctest.Wait()
+
+		fnCalled := false
+		if _, ok := s.getWith("stale", func(v stats) int {
+			fnCalled = true
+			return v.hits
+		}); ok || fnCalled {
+			t.Fatalf("s.getWith(stale) = (ok=%v, fnCalled=%v), want (false, false)", ok, fnCalled)
+		}
+		if len(reasons) != 0 {
+			t.Fatalf("getWith must not trigger OnEvict, got %v", reasons)
+		}
+		if _, ok := s.getMutWith("stale", func(v stats) (stats, int) {
+			fnCalled = true
+			return v, v.hits
+		}); ok || fnCalled {
+			t.Fatalf("s.getMutWith(stale) = (ok=%v, fnCalled=%v), want (false, false)", ok, fnCalled)
+		}
+		if !slices.Equal(reasons, []EvictReason{EvictExpired}) {
+			t.Fatalf("reasons after getMutWith(stale) = %v, want [expired]", reasons)
+		}
+		if _, ok := s.items["stale"]; ok {
+			t.Fatal("expected stale entry to be eagerly deleted by getMutWith")
+		}
+
+		// Nil callback panics; closed cache returns (zero, false) without calling fn.
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatal("expected GetWith(nil) to panic")
+				}
+			}()
+			_, _ = c.GetWith("s1", (func(stats) int)(nil))
+		}()
+		func() {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatal("expected GetMutWith(nil) to panic")
+				}
+			}()
+			_, _ = c.GetMutWith("s1", (func(stats) (stats, int))(nil))
+		}()
+
+		c.Close()
+		closedCalled := false
+		if _, ok := c.GetWith("s1", func(_ stats) int {
+			closedCalled = true
+			return 1
+		}); ok || closedCalled {
+			t.Fatal("expected GetWith on closed cache to return (0, false) without calling fn")
+		}
+		if _, ok := c.GetMutWith("s1", func(v stats) (stats, int) {
+			closedCalled = true
+			return v, 1
+		}); ok || closedCalled {
+			t.Fatal("expected GetMutWith on closed cache to return (0, false) without calling fn")
+		}
+	})
+
+	// Concurrent GetWith + GetMutWith on a composite map field must be race-free under -race.
+	type groupState struct {
+		members map[int]struct{}
+		version int
+	}
+	c := NewBuilder[string, groupState]().Shards(4).DefaultTTL(time.Minute).Build()
+	defer c.Close()
+
+	c.Set("group:1", groupState{members: make(map[int]struct{})})
+
+	var wg sync.WaitGroup
+	for w := range 4 {
+		wg.Go(func() {
+			for i := range 200 {
+				id := w*1000 + i
+				c.GetMutWith("group:1", func(g groupState) (groupState, int) {
+					g.members[id] = struct{}{}
+					g.version++
+					return g, g.version
+				})
+			}
+		})
+	}
+	for range 4 {
+		wg.Go(func() {
+			for i := range 200 {
+				_, _ = c.GetWith("group:1", func(g groupState) bool {
+					_, ok := g.members[i]
+					return ok
+				})
+			}
+		})
+	}
+	wg.Wait()
+
+	finalLen, ok := c.GetWith("group:1", func(g groupState) int {
+		return len(g.members)
+	})
+	if !ok || finalLen != 800 {
+		t.Fatalf("final group members len = (%d, %v), want (800, true)", finalLen, ok)
+	}
+}
+
+func TestPredicateAndCallbackPanicReleasesShardLock(t *testing.T) {
+	type counter struct {
+		count int
+	}
+	c := NewBuilder[string, counter]().Shards(1).DefaultTTL(time.Minute).Build()
+	defer c.Close()
+
+	c.Set("k", counter{count: 10})
+
+	expectPanic := func(name string, fn func()) {
+		t.Helper()
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatalf("%s: expected panic, got nil", name)
+			}
+		}()
+		fn()
+	}
+
+	expectPanic("SetIf(live)", func() {
+		c.SetIf("k", counter{count: 20}, func(_ counter, _ bool) bool { panic("setif live boom") })
+	})
+	expectPanic("SetIf(absent)", func() {
+		c.SetIf("absent", counter{count: 20}, func(_ counter, _ bool) bool { panic("setif absent boom") })
+	})
+	expectPanic("TouchIf", func() {
+		c.TouchIf("k", func(_ counter) bool { panic("touchif boom") })
+	})
+	expectPanic("GetWith", func() {
+		_, _ = c.GetWith("k", func(_ counter) int { panic("getwith boom") })
+	})
+	expectPanic("GetMutWith", func() {
+		_, _ = c.GetMutWith("k", func(v counter) (counter, int) {
+			v.count = 999
+			panic("getmutwith boom")
+		})
+	})
+
+	// Shard lock must have been released cleanly and partial value-struct mutation must NOT be written back.
+	got, ok := c.Get("k")
+	if !ok || got.count != 10 {
+		t.Fatalf("Get(k) after panics = (%+v, %v), want ({10}, true)", got, ok)
+	}
+	c.Set("k", counter{count: 42})
+	if got, ok := c.Get("k"); !ok || got.count != 42 {
+		t.Fatalf("Get(k) after recovery Set = (%+v, %v), want ({42}, true)", got, ok)
+	}
+}
+
 func BenchmarkCacheSet(b *testing.B) {
 	c := NewBuilder[int, int]().Shards(32).DefaultTTL(time.Minute).Build()
 	defer c.Close()
@@ -1699,6 +2226,44 @@ func BenchmarkCacheSet(b *testing.B) {
 	b.ResetTimer()
 	for i := range b.N {
 		c.Set(i&4095, i)
+	}
+}
+
+func BenchmarkCacheWithTTLSet(b *testing.B) {
+	c := NewBuilder[int, int]().Shards(32).Build()
+	defer c.Close()
+
+	b.ResetTimer()
+	for i := range b.N {
+		c.WithTTL(time.Minute).Set(i&4095, i)
+	}
+}
+
+func BenchmarkCacheSetIf(b *testing.B) {
+	c := NewBuilder[int, int]().Shards(32).DefaultTTL(time.Minute).Build()
+	defer c.Close()
+
+	b.ResetTimer()
+	for i := range b.N {
+		c.SetIf(i&4095, i, func(old int, exists bool) bool {
+			return !exists || old != i
+		})
+	}
+}
+
+func BenchmarkCacheTouchIf(b *testing.B) {
+	c := NewBuilder[int, int]().Shards(32).DefaultTTL(time.Minute).Build()
+	defer c.Close()
+
+	for i := range 4096 {
+		c.Set(i, i)
+	}
+
+	b.ResetTimer()
+	for i := range b.N {
+		c.TouchIf(i&4095, func(v int) bool {
+			return v >= 0
+		})
 	}
 }
 
@@ -1714,6 +2279,39 @@ func BenchmarkCacheGet(b *testing.B) {
 	b.ResetTimer()
 	for i := range b.N {
 		_, _ = c.Get(i & 4095)
+	}
+}
+
+func BenchmarkCacheGetWith(b *testing.B) {
+	c := NewBuilder[int, int]().Shards(32).DefaultTTL(time.Minute).Build()
+	defer c.Close()
+
+	for i := range 4096 {
+		c.Set(i, i)
+	}
+
+	b.ResetTimer()
+	for i := range b.N {
+		_, _ = c.GetWith(i&4095, func(v int) int {
+			return v + 1
+		})
+	}
+}
+
+func BenchmarkCacheGetMutWith(b *testing.B) {
+	c := NewBuilder[int, int]().Shards(32).DefaultTTL(time.Minute).Build()
+	defer c.Close()
+
+	for i := range 4096 {
+		c.Set(i, i)
+	}
+
+	b.ResetTimer()
+	for i := range b.N {
+		_, _ = c.GetMutWith(i&4095, func(v int) (int, int) {
+			v++
+			return v, v
+		})
 	}
 }
 

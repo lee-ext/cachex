@@ -4,9 +4,9 @@
 
 ## Features & Advantages
 
-- **Zero dependencies & minimal API**: Pure Go standard library (`hash/maphash.Comparable`, `slices.SortFunc`, `clear`, `iter.Seq2`, `math/bits`, `sync.WaitGroup.Go`). Compact ~1.6k LOC codebase with only two core public concepts: `Cache[K, V]` (configured via `Builder[K, V]`) and `EvictReason`.
+- **Zero dependencies & minimal API**: Pure Go standard library (`hash/maphash.Comparable`, `slices.SortFunc`, `clear`, `iter.Seq2`, `math/bits`, `sync.WaitGroup.Go`). Compact ~2k LOC codebase with minimal public types: `Cache[K, V]` (configured via `Builder[K, V]`), `TTLScope[K, V]`, and `EvictReason`.
 - **Nanosecond-level, zero-allocation hot paths**: ~10–12 ns parallel `Get`, ~18 ns single `Get`, ~25 ns `Set`—all **0 B/op, 0 allocs/op**, with zero serialization overhead for native Go types (`Cache[K comparable, V any]`).
-- **Strong consistency (Read-Your-Own-Writes)**: Unlike async-buffer caches, every `Set`, `SetNX`, `Touch`, `Delete`, and `Take` is immediately visible to subsequent reads.
+- **Strong consistency (Read-Your-Own-Writes)**: Unlike async-buffer caches, every `Set`, `SetIf`, `Touch`, `TouchIf`, `GetMutWith`, `Delete`, and `Take` is immediately visible to subsequent reads.
 - **Zero-config 5ms sub-wheel granularity across any TTL (1ms to years)**: Combines a 5ms bitset sub-wheel (`[0, 1s)`), a fixed 1s wheel (`[1s, 1h)`), and a pre-sorted overflow slice (`> 1h`)—no tick interval to tune, no O(N) full-table cleanup scans, and **zero hot-path sorting** (actual callback latency depends on OS scheduling, lock contention, and callback load).
 - **GC-friendly flat memory layout**: Contiguous slices with `clear()` and `int64` monotonic millisecond timestamps instead of pointer-heavy linked lists, trees, or per-entry `time.Timer` heaps—cutting memory by ~46% and GC object count by ~50% vs `time.AfterFunc` under 100k delayed tasks.
 - **Zero goroutine storms under burst expirations**: 100,000 simultaneous expirations run smoothly on 1 scheduler goroutine (or a bounded `.EvictWorkers(n)` batch pool) instead of spawning tens of thousands of `AfterFunc` goroutines.
@@ -23,7 +23,7 @@
   - Versioned entries (`version uint64`) eliminate O(N) removal scans on overwrite/delete, with automatic overflow zombie compaction and lazy expiration on `Get`.
 - **Monotonic Clock**: Expiration timestamps are stored as `int64` millisecond offsets from an epoch (`time.Since(epoch).Milliseconds()`), avoiding `time.Time` pointer/GC overhead and NTP clock jumps. Timed writes and renewals read the clock under the shard write lock so lock-wait time does not consume short TTLs, while `NoTTL` writes defer clock reads unless needed. `Take` and `Delete` check deadlines before overflow compaction.
 - **Optional Bounded Capacity**: `.MaxEntries(n)` gives each shard a quota of `ceil(n / shards)` (approximate global limit, not strict LRU) and samples up to 5 entries (expired first, then earliest-expiring, then oldest version) with zero extra memory overhead.
-- **Unified Resource Cleanup (`.OnEvict`) & `Take`**: Configure `.OnEvict(fn)` on `Builder[K, V]` to receive `(key, value, reason)` outside shard locks at most once per entry. Foreground mutations (`Set`, `Delete`, `Clear`, `Close`) invoke `OnEvict` synchronously on the calling goroutine, while background expirations run on the scheduler goroutine or an optional bounded batch worker pool via `.EvictWorkers(n)` (a full queue backpressures the scheduler and workers may complete callbacks out of order). Background timer and `Close()` callbacks isolate panics per entry, while ordinary mutations propagate panics. Use `Take(key)` to atomically remove and reclaim ownership without triggering `OnEvict`. Plain caches without `.OnEvict` skip all eviction tracking.
+- **Unified Resource Cleanup (`.OnEvict`) & `Take`**: Configure `.OnEvict(fn)` on `Builder[K, V]` to receive `(key, value, reason)` outside shard locks at most once per entry. Foreground mutations (`Set`, `SetIf`, `Touch`, `TouchIf`, `GetMutWith`, `Delete`, `Clear`, `Close`) invoke `OnEvict` synchronously on the calling goroutine, while background expirations run on the scheduler goroutine or an optional bounded batch worker pool via `.EvictWorkers(n)` (a full queue backpressures the scheduler and workers may complete callbacks out of order). Background timer and `Close()` callbacks isolate panics per entry, while ordinary mutations propagate panics. Use `Take(key)` to atomically remove and reclaim ownership without triggering `OnEvict`. Plain caches without `.OnEvict` skip all eviction tracking.
 
 ## Install
 
@@ -54,11 +54,13 @@ func main() {
 		Build()
 	defer c.Close()
 
-	c.Set("user:42", "alice")                         // uses default TTL (5m)
-	c.SetWithTTL("user:43", "bob", 30*time.Second)    // explicit TTL
-	c.SetWithTTL("config:v1", "prod", cachex.NoTTL)   // never expires (-1)
-	c.SetNX("msg:1001", "dedup")                      // set if absent/expired
-	c.Touch("user:42")                                // renew with default TTL
+	c.Set("user:42", "alice")                                                // uses default TTL (5m)
+	c.WithTTL(30 * time.Second).Set("user:43", "bob")                        // explicit TTL via reusable scope
+	c.WithTTL(cachex.NoTTL).Set("config:v1", "prod")                         // never expires (-1)
+	c.SetIf("msg:1001", "dedup", func(_ string, exists bool) bool { return !exists }) // atomic insert-if-absent
+	c.Touch("user:42")                                                       // renew with default TTL
+	c.TouchIf("user:42", func(v string) bool { return v == "alice" })        // atomic conditional renew
+	c.GetMutWith("user:42", func(v string) (string, int) { v += "!"; return v, len(v) }) // atomic zero-alloc update
 
 	if name, ok := c.Get("user:42"); ok {
 		fmt.Println("hit:", name)
@@ -72,8 +74,8 @@ func main() {
 
 > **TTL semantics**:
 > - `cachex.NoTTL` (`-1`) marks an entry as never expiring.
-> - Passing `0` or any other non-positive duration to `*WithTTL` treats the entry as immediately expired (not stored / deletes any existing entry).
-> - Calling `Set`, `SetNX`, or `Touch` without configuring `.DefaultTTL(...)` panics (fail-fast).
+> - Passing `0` or any other non-positive duration via `WithTTL(...)` treats the entry as immediately expired (`Set`/`Touch`/`TouchIf` delete any matching existing entry; `SetIf` returns `false` without storing or deleting).
+> - Calling `Set`, `SetIf`, `Touch`, or `TouchIf` directly on `Cache` without configuring `.DefaultTTL(...)` panics (fail-fast).
 
 ## Keyed Delayed Tasks (`Cache[K, struct{}]` / `Cache[K, Payload]` + `.OnEvict` + `Take`)
 
@@ -91,11 +93,12 @@ tasks := cachex.NewBuilder[string, struct{}]().
 	Build()
 defer tasks.Close()
 
-// Schedule a delayed task (e.g., message ACK timeout).
-tasks.SetWithTTL("ack:msg-1001", struct{}{}, 5*time.Second)
+// Schedule delayed tasks via a reusable zero-allocation TTL scope.
+ack := tasks.WithTTL(5 * time.Second)
+ack.Set("ack:msg-1001", struct{}{})
 
 // Reschedule / debounce without allocating a new timer.
-tasks.TouchWithTTL("ack:msg-1001", 10*time.Second)
+tasks.WithTTL(10 * time.Second).Touch("ack:msg-1001")
 
 // ACK arrived: cancel silently without invoking OnEvict.
 tasks.Take("ack:msg-1001")
@@ -134,10 +137,10 @@ Measured on Apple M6 (Go 1.27.5) with 100,000 keyed delayed tasks (`cachex`: 32 
 |---|---|---|---|---|---|
 | **Focus** | Simple TTL cache | Max hit ratio (W-TinyLFU) | Off-GC `[]byte` ring buffer | Exact LRU / TTL | **Minimalist high-throughput TTL cache & delayed tasks** |
 | **Concurrency** | Single global `RWMutex` | Async write buffer + shards | Sharded locks | Global or sharded lock | **Sharded `RWMutex` + 128B cache-line padding** |
-| **Read-your-own-writes** | Yes | **No** (async/eventual) | Yes | Yes | **Yes (strong consistency, atomic `SetNX`/`Touch`/`Take`)** |
+| **Read-your-own-writes** | Yes | **No** (async/eventual) | Yes | Yes | **Yes (strong consistency, atomic `SetIf`/`TouchIf`/`GetMutWith`/`Take`)** |
 | **Expiration** | Periodic **O(N) full scan** | Background buckets/queues | Ring overwrite / fixed TTL | Heap / linked list (pointer-heavy) | **5ms bitset sub-wheel + 1s wheel + off-lock pre-sorted overflow** |
 | **Types & Serialization** | `any` (boxing) | Generics | `[]byte` only (needs marshal) | Generics | **Native `Cache[K comparable, V any]`, zero serialization** |
-| **Dependencies & Size** | Light, legacy | Heavy (thousands of LOC) | Medium | Light–medium | **0 dependencies, ~1.6k LOC** |
+| **Dependencies & Size** | Light, legacy | Heavy (thousands of LOC) | Medium | Light–medium | **0 dependencies, ~2k LOC** |
 
 ## License
 

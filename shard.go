@@ -80,17 +80,15 @@ func addTTL(now int64, ttl time.Duration) int64 {
 	return now + d
 }
 
-// set stores (key, value, ttl) and reports whether the entry was stored.
-// When onlyIfAbsent is true (SetNX), an existing live entry is left untouched.
-// If the entry tightened this shard's earliest 5ms sub-wheel wakeup,
-// notifyEarly runs immediately after unlocking—before any old-value OnEvict
-// callback—so a slow or panicking callback cannot delay or cancel the wakeup.
-func (s *shard[K, V]) set(key K, value V, ttl time.Duration, onlyIfAbsent bool) bool {
+// set unconditionally stores (key, value, ttl) (or deletes key on non-positive
+// TTL other than NoTTL). If the entry tightened this shard's earliest 5ms
+// sub-wheel wakeup, notifyEarly runs immediately after unlocking—before any
+// old-value OnEvict callback—so a slow or panicking callback cannot delay or
+// cancel the wakeup.
+func (s *shard[K, V]) set(key K, value V, ttl time.Duration) {
 	if isExpiredTTL(ttl) {
-		if !onlyIfAbsent {
-			s.delete(key)
-		}
-		return false
+		s.delete(key)
+		return
 	}
 	var evictKey K
 	var evictValue V
@@ -100,7 +98,7 @@ func (s *shard[K, V]) set(key K, value V, ttl time.Duration, onlyIfAbsent bool) 
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return false
+		return
 	}
 	// Read the monotonic clock inside the write lock so lock-wait time does not
 	// eat into short TTLs, while still deferring clock reads on NoTTL writes
@@ -111,24 +109,17 @@ func (s *shard[K, V]) set(key K, value V, ttl time.Duration, onlyIfAbsent bool) 
 	}
 	existing, exists := s.items[key]
 	if exists {
-		expired := false
-		if (onlyIfAbsent || s.onEvict != nil) && existing.expireAt > 0 {
-			if ttl == NoTTL {
-				now = nowMs(s.epoch)
-			}
-			expired = now >= existing.expireAt
-		}
-		if onlyIfAbsent && !expired {
-			s.mu.Unlock()
-			return false
-		}
 		if s.onEvict != nil {
 			evictKey = key
 			evictValue = existing.value
-			if expired {
-				evictReason = EvictExpired
-			} else {
-				evictReason = EvictReplaced
+			evictReason = EvictReplaced
+			if existing.expireAt > 0 {
+				if ttl == NoTTL {
+					now = nowMs(s.epoch)
+				}
+				if now >= existing.expireAt {
+					evictReason = EvictExpired
+				}
 			}
 			evicted = true
 		}
@@ -147,52 +138,165 @@ func (s *shard[K, V]) set(key K, value V, ttl time.Duration, onlyIfAbsent bool) 
 	if evicted && s.onEvict != nil {
 		s.onEvict(evictKey, evictValue, evictReason)
 	}
-	return true
 }
 
-func (s *shard[K, V]) touch(key K, ttl time.Duration) bool {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
+// setIf atomically evaluates pred(old, exists) under the shard write lock and
+// stores (key, value, ttl) only if pred returns true. Lazily expired entries
+// are presented to pred as (zero, false) and eagerly removed if pred returns
+// false. Passing 0 or another non-positive TTL (other than NoTTL) returns false
+// without calling pred or mutating the cache.
+func (s *shard[K, V]) setIf(key K, value V, ttl time.Duration, pred func(old V, exists bool) bool) bool {
+	if pred == nil {
+		panic("cachex: nil predicate")
+	}
+	if isExpiredTTL(ttl) {
 		return false
 	}
-	existing, exists := s.items[key]
-	if !exists {
-		s.mu.Unlock()
-		return false
-	}
-	var now int64
-	hasFiniteTTL := ttl > 0
-	if hasFiniteTTL {
-		now = nowMs(s.epoch)
-	}
-	expired := false
-	if existing.expireAt > 0 {
-		if !hasFiniteTTL {
-			now = nowMs(s.epoch)
-		}
-		expired = now >= existing.expireAt
-	}
-	if expired || isExpiredTTL(ttl) {
-		delete(s.items, key)
-		s.maybeCompactOverflowLocked()
-		s.mu.Unlock()
-		if s.onEvict != nil {
-			reason := EvictDeleted
-			if expired {
-				reason = EvictExpired
-			}
-			s.onEvict(key, existing.value, reason)
-		}
-		return !expired
-	}
-	earlyMs := s.putLocked(key, existing.value, ttl, now, existing, true)
-	s.mu.Unlock()
-
+	stored, earlyMs, evictKey, evictValue, evictReason, evicted := s.setIfLocked(key, value, ttl, pred)
 	if earlyMs > 0 && s.notifyEarly != nil {
 		s.notifyEarly(earlyMs)
 	}
-	return true
+	if evicted && s.onEvict != nil {
+		s.onEvict(evictKey, evictValue, evictReason)
+	}
+	return stored
+}
+
+func (s *shard[K, V]) setIfLocked(key K, value V, ttl time.Duration, pred func(old V, exists bool) bool) (
+	stored bool, earlyMs int64, evictKey K, evictValue V, evictReason EvictReason, evicted bool,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false, 0, evictKey, evictValue, 0, false
+	}
+
+	var now int64
+	var hasNow bool
+	existing, exists := s.items[key]
+	if exists {
+		expired := false
+		if existing.expireAt > 0 {
+			now = nowMs(s.epoch)
+			hasNow = true
+			expired = now >= existing.expireAt
+		}
+		var zeroV V
+		var ok bool
+		if expired {
+			ok = pred(zeroV, false)
+		} else {
+			ok = pred(existing.value, true)
+		}
+		if !ok {
+			if expired {
+				delete(s.items, key)
+				s.maybeCompactOverflowLocked()
+				if s.onEvict != nil {
+					return false, 0, key, existing.value, EvictExpired, true
+				}
+			}
+			return false, 0, evictKey, evictValue, 0, false
+		}
+		if s.onEvict != nil {
+			evictKey = key
+			evictValue = existing.value
+			if expired {
+				evictReason = EvictExpired
+			} else {
+				evictReason = EvictReplaced
+			}
+			evicted = true
+		}
+		if ttl != NoTTL && !hasNow {
+			now = nowMs(s.epoch)
+		}
+		earlyMs = s.putLocked(key, value, ttl, now, existing, true)
+		return true, earlyMs, evictKey, evictValue, evictReason, evicted
+	}
+
+	var zeroV V
+	if !pred(zeroV, false) {
+		return false, 0, evictKey, evictValue, 0, false
+	}
+	if s.maxEntries > 0 && len(s.items) >= s.maxEntries {
+		now = nowMs(s.epoch)
+		hasNow = true
+		evictKey, evictValue, evictReason, evicted = s.evictOneLocked(now)
+	}
+	if ttl != NoTTL && !hasNow {
+		now = nowMs(s.epoch)
+	}
+	earlyMs = s.putLocked(key, value, ttl, now, existing, false)
+	return true, earlyMs, evictKey, evictValue, evictReason, evicted
+}
+
+func (s *shard[K, V]) touch(key K, ttl time.Duration) bool {
+	return s.touchCore(key, ttl, nil)
+}
+
+func (s *shard[K, V]) touchIf(key K, ttl time.Duration, pred func(value V) bool) bool {
+	if pred == nil {
+		panic("cachex: nil predicate")
+	}
+	return s.touchCore(key, ttl, pred)
+}
+
+func (s *shard[K, V]) touchCore(key K, ttl time.Duration, pred func(value V) bool) bool {
+	updated, earlyMs, evictValue, evictReason, evicted := s.touchLocked(key, ttl, pred)
+	if earlyMs > 0 && s.notifyEarly != nil {
+		s.notifyEarly(earlyMs)
+	}
+	if evicted && s.onEvict != nil {
+		s.onEvict(key, evictValue, evictReason)
+	}
+	return updated
+}
+
+func (s *shard[K, V]) touchLocked(key K, ttl time.Duration, pred func(value V) bool) (
+	updated bool, earlyMs int64, evictValue V, evictReason EvictReason, evicted bool,
+) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false, 0, evictValue, 0, false
+	}
+	existing, exists := s.items[key]
+	if !exists {
+		return false, 0, evictValue, 0, false
+	}
+	var now int64
+	var hasNow bool
+	expired := false
+	if existing.expireAt > 0 {
+		now = nowMs(s.epoch)
+		hasNow = true
+		expired = now >= existing.expireAt
+	}
+	if expired {
+		delete(s.items, key)
+		s.maybeCompactOverflowLocked()
+		if s.onEvict != nil {
+			return false, 0, existing.value, EvictExpired, true
+		}
+		return false, 0, evictValue, 0, false
+	}
+	if pred != nil && !pred(existing.value) {
+		return false, 0, evictValue, 0, false
+	}
+	if isExpiredTTL(ttl) {
+		delete(s.items, key)
+		s.maybeCompactOverflowLocked()
+		if s.onEvict != nil {
+			return true, 0, existing.value, EvictDeleted, true
+		}
+		return true, 0, evictValue, 0, false
+	}
+	if ttl != NoTTL && !hasNow {
+		now = nowMs(s.epoch)
+	}
+	earlyMs = s.putLocked(key, existing.value, ttl, now, existing, true)
+	return true, earlyMs, evictValue, 0, false
 }
 
 func (s *shard[K, V]) putLocked(key K, value V, ttl time.Duration, now int64, existing entry[V], exists bool) int64 {
@@ -283,6 +387,51 @@ func (s *shard[K, V]) get(key K) (V, time.Duration, bool) {
 		return e.value, time.Duration(e.expireAt-now) * time.Millisecond, true
 	}
 	return e.value, NoTTL, true
+}
+
+func (s *shard[K, V]) getWith[R any](key K, fn func(value V) R) (R, bool) {
+	var zero R
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	e, ok := s.items[key]
+	if !ok {
+		return zero, false
+	}
+	if e.expireAt > 0 && nowMs(s.epoch) >= e.expireAt {
+		return zero, false
+	}
+	return fn(e.value), true
+}
+
+func (s *shard[K, V]) getMutWith[R any](key K, fn func(value V) (V, R)) (R, bool) {
+	res, ok, evictValue, expired := s.getMutWithLocked(key, fn)
+	if expired && s.onEvict != nil {
+		s.onEvict(key, evictValue, EvictExpired)
+	}
+	return res, ok
+}
+
+func (s *shard[K, V]) getMutWithLocked[R any](key K, fn func(value V) (V, R)) (res R, ok bool, evictValue V, expired bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return res, false, evictValue, false
+	}
+	e, exists := s.items[key]
+	if !exists {
+		return res, false, evictValue, false
+	}
+	if e.expireAt > 0 && nowMs(s.epoch) >= e.expireAt {
+		delete(s.items, key)
+		s.maybeCompactOverflowLocked()
+		if s.onEvict != nil {
+			return res, false, e.value, true
+		}
+		return res, false, evictValue, false
+	}
+	e.value, res = fn(e.value)
+	s.items[key] = e
+	return res, true, evictValue, false
 }
 
 func (s *shard[K, V]) has(key K) bool {

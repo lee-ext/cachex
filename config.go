@@ -4,8 +4,9 @@ import "time"
 
 const (
 	// NoTTL indicates that a cache entry never expires.
-	// Passing 0 or any other non-positive TTL to SetWithTTL/SetNXWithTTL/TouchWithTTL
-	// treats the entry as immediately expired (not stored / deleted).
+	// Passing 0 or any other non-positive TTL via Cache.WithTTL treats the entry
+	// as immediately expired (Set/Touch/TouchIf delete any matching existing
+	// entry; SetIf returns false without storing or deleting).
 	NoTTL time.Duration = -1
 
 	defaultShards        = 32
@@ -114,10 +115,11 @@ func (b Builder[K, V]) MaxEntries(n int) Builder[K, V] {
 	return b
 }
 
-// DefaultTTL sets the default TTL used by Set, SetNX, and Touch when no
-// explicit TTL is provided. Pass a positive duration or NoTTL (-1).
-// Passing 0 or any other non-positive duration panics in Build.
-// If DefaultTTL is not configured, calling Set, SetNX, or Touch panics.
+// DefaultTTL sets the default TTL used by Set, SetIf, Touch, and TouchIf when
+// called directly on Cache rather than through Cache.WithTTL.
+// Pass a positive duration or NoTTL (-1). Passing 0 or any other non-positive
+// duration panics in Build. If DefaultTTL is not configured, calling Set,
+// SetIf, Touch, or TouchIf directly on Cache panics.
 func (b Builder[K, V]) DefaultTTL(d time.Duration) Builder[K, V] {
 	b.cfg.defaultTTL = d
 	b.cfg.hasDefaultTTL = true
@@ -135,8 +137,8 @@ func (b Builder[K, V]) DefaultTTL(d time.Duration) Builder[K, V] {
 //
 // Timer callbacks run on the background expiration goroutine or the optional
 // EvictWorkers pool and isolate panics per entry so one failing callback cannot
-// halt expiration or Close; panics from ordinary mutations (Set, SetNX, Touch,
-// Delete, Clear, Take) propagate to the caller.
+// halt expiration or Close; panics from ordinary mutations (Set, SetIf, Touch,
+// TouchIf, GetMutWith, Delete, Clear, Take) propagate to the caller.
 //
 // WARNING: Keep callbacks short—do NOT perform synchronous slow or blocking
 // operations (network I/O, RPC calls, database writes, disk flushes) inside fn,
